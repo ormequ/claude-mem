@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'bun:test';
-import { redactSensitive, redactJsonStrings, loadRedactionConfig, hasRedactionMarker, OVERSIZE_MARKER } from '../../src/utils/redaction.js';
+import { describe, it, expect, spyOn } from 'bun:test';
+import { redactSensitive, redactJsonStrings, loadRedactionConfig, hasRedactionMarker, OVERSIZE_MARKER, _resetRedactionConfigCache } from '../../src/utils/redaction.js';
+import { logger } from '../../src/utils/logger.js';
 
 describe('redactSensitive', () => {
   it('returns input unchanged when config.enabled is false', () => {
@@ -104,6 +105,38 @@ describe('redactSensitive built-in patterns', () => {
     expect(Object.keys(result.counts)).toEqual(['pypi_token']);
   });
 
+  // Databricks PATs (`dapi` + 32 hex) and HashiCorp Vault service/batch
+  // tokens (`hvs.` / `hvb.` + base64url). Fixtures are split for push
+  // protection too.
+  const DATABRICKS_HEX = '0123456789abcdef'.repeat(2);
+  const VAULT_SERVICE_BODY = 'CAESIJ' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-'.repeat(2) + 'aBcDeFgHiJkLmNo';
+  const VAULT_BATCH_BODY = 'AAAAAQ' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-'.repeat(4);
+  it.each([
+    ['databricks_token', 'DATABRICKS_TOKEN=' + 'da' + 'pi' + DATABRICKS_HEX + ' tail'],
+    ['databricks_token', 'token = ' + 'da' + 'pi' + DATABRICKS_HEX + '-2 tail'],
+    ['databricks_token', '{"token_value": "' + 'da' + 'pi' + DATABRICKS_HEX + '"} tail'],
+    ['vault_token', 'VAULT_TOKEN=' + 'hv' + 's.' + VAULT_SERVICE_BODY + ' tail'],
+    ['vault_token', 'token                  ' + 'hv' + 's.' + VAULT_SERVICE_BODY + ' tail'],
+    ['vault_token', 'export VAULT_TOKEN=' + 'hv' + 'b.' + VAULT_BATCH_BODY + ' tail'],
+  ])('redacts a %s', (name, input) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/'\/>(?:"\})? tail$/);
+    expect(result.redacted).not.toMatch(/dapi0123|hv[sb]\.[A-Z]/);
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  it.each([
+    'dapi' + 'short',
+    'the dapi' + 'deadbeef helper',
+    'da' + 'pi' + DATABRICKS_HEX + 'ff',
+    'hv' + 's.' + 'short',
+    'hv' + 's.' + VAULT_SERVICE_BODY.repeat(2),
+    'hv' + 'b.' + 'aBcDeFgHiJkLmNo',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
   // Two providers claude-mem's own OpenAI-compatible presets onboard users for
   // (src/shared/openai-compat-presets.ts): the NVIDIA NIM hint says the key
   // starts with `nvapi-`, Runcrate's says `rc_live_`. Neither prefix was
@@ -173,6 +206,204 @@ describe('redactSensitive built-in patterns', () => {
     'xai-short',
     'the xai-sdk package',
     'gsk_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
+  // Perplexity API keys (`pplx-` + 48 alphanumerics); split for push
+  // protection like the fixtures above.
+  const PPLX_BODY = 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789' + 'AbCdEfGhIjKl';
+  it.each([
+    ['perplexity_key', 'export PERPLEXITY_API_KEY=' + 'ppl' + 'x-' + PPLX_BODY + ' tail'],
+    ['perplexity_key', 'curl -H "Authorization: Bearer ' + 'ppl' + 'x-' + PPLX_BODY + '" tail'],
+    ['perplexity_key', '{"api_key":"' + 'ppl' + 'x-' + PPLX_BODY + '"} tail'],
+  ])('redacts a %s in %s', (name, input) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/ tail$/);
+    expect(result.redacted).not.toContain('aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789');
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  // Every vendor key printed at the start of a line: the worker scans
+  // JSON.stringify(toolResponse), where that newline (or a tab/CR) arrives as
+  // the two characters `\n`, which a bare `\b` can't match after. Split
+  // literals keep GitHub push protection off these fake fixtures.
+  const A36 = 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789';
+  const HEX64 = '0123456789abcdef'.repeat(4);
+  const AFTER_NEWLINE_KEYS: [string, string][] = [
+    ['github_pat', 'gh' + 'p_' + A36],
+    ['openai_key', 's' + 'k-ABCDEFGHIJ1234567890abcdef'],
+    ['anthropic_key', 's' + 'k-ant-api03-abcdef1234567890ABCDEF'],
+    ['slack_token', 'xox' + 'b-1234567890-0987654321-abcdefghijklmnop'],
+    ['jwt', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.AbCdEf0123456789'],
+    ['stripe_key', 'sk' + '_live_abcdefghijklmnopqrstuvwx'],
+    ['google_api_key', 'AI' + 'zaSyA-0123456789abcdefghijklmnopqrstu'],
+    ['google_oauth_token', 'ya' + '29.' + A36],
+    ['gitlab_token', 'gl' + 'pat-' + 'aBcDeFgHiJkLmNoPqRsT'],
+    ['huggingface_token', 'h' + 'f_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ01234567'],
+    ['npm_token', 'np' + 'm_' + A36],
+    ['docker_pat', 'dckr' + '_pat_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0'],
+    ['linear_key', 'lin_' + 'api_' + A36 + 'abcd'],
+    ['notion_token', 'nt' + 'n_' + '1234567890' + A36],
+    ['sendgrid_key', 'S' + 'G.' + 'aBcDeFgHiJkLmNoPqRsTuV' + '.' + A36 + 'aBcDeFg'],
+    ['digitalocean_token', 'do' + 'p_v1_' + HEX64],
+    ['shopify_token', 'shp' + 'at_' + HEX64.slice(0, 32)],
+    ['pypi_token', 'py' + 'pi-AgE' + A36 + A36],
+    ['databricks_token', 'da' + 'pi' + HEX64.slice(0, 32)],
+    ['vault_token', 'hv' + 's.' + A36.repeat(3)],
+    ['nvidia_nim_key', 'nv' + 'api-' + A36],
+    ['runcrate_key', 'rc_' + 'live_' + A36],
+    ['groq_key', 'gs' + 'k_' + A36 + 'aBcDeFgHiJkLmNoP'],
+    ['xai_key', 'xa' + 'i-' + A36 + A36 + 'aBcDeFgH'],
+    ['perplexity_key', 'ppl' + 'x-' + A36 + 'AbCdEfGhIjKl'],
+    ['supabase_token', 'sb' + 'p_' + HEX64.slice(0, 40)],
+    ['sentry_token', 'sntr' + 'yu_' + HEX64],
+    ['claude_mem_key', 'cm' + 'em_' + A36 + 'abcdefg'],
+  ];
+  it.each(AFTER_NEWLINE_KEYS)('redacts a %s printed right after a newline, raw and JSON-escaped', (name, key) => {
+    for (const separator of ['\n', '\t', '\r\n']) {
+      const output = `Deployment ready.${separator}${key}`;
+      for (const text of [output, JSON.stringify({ stdout: output })]) {
+        const result = redactSensitive(text, cfg);
+        expect(result.counts[name]).toBe(1);
+        expect(result.redacted).not.toContain(key);
+      }
+      const stored = redactSensitive(JSON.stringify({ stdout: output }), cfg).redacted;
+      expect(JSON.parse(stored).stdout).toBe(`Deployment ready.${separator}<redacted type='${name}'/>`);
+    }
+  });
+
+  it('still leaves a key-shaped run inside a longer word alone', () => {
+    const word = 'xgh' + 'p_' + A36;
+    expect(redactSensitive(word, cfg).redacted).toBe(word);
+    expect(redactSensitive(JSON.stringify({ stdout: `a ${word}` }), cfg).redacted).toBe(JSON.stringify({ stdout: `a ${word}` }));
+  });
+
+  // Perplexity model ids share the `pplx-` prefix; their `-`/`.` separators
+  // and short bodies keep them out of the 48-alphanumeric key pattern.
+  it.each([
+    'pplx-embed-v1-4b',
+    'pplx-decider-v1.2',
+    'the pplx- prefix',
+    'pplx_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789AbCdEfGhIjKl',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
+  // Supabase and Sentry tokens; split for push protection too.
+  const SUPABASE_BODY = '0123456789abcdef0123' + '456789abcdef01234567';
+  const SENTRY_USER_BODY = '0123456789abcdef0123456789abcdef' + '0123456789abcdef0123456789abcdef';
+  const SENTRY_ORG_PAYLOAD = 'eyJpYXQiOjE3MDAwMDAwMDAuMDAwMDAwLCJ1cmwiOiJodHRwczovL3NlbnRyeS5pbyIs' + 'Im9yZyI6ImV4YW1wbGUtb3JnIn0=';
+  const SENTRY_ORG_SECRET = 'aBcDeFgHiJkLmNoPqRsTuVwXy' + 'Z0123456789+/aBcDe';
+  it.each([
+    ['supabase_token', 'export SUPABASE_ACCESS_TOKEN=' + 'sb' + 'p_' + SUPABASE_BODY + ' tail', SUPABASE_BODY],
+    ['supabase_token', '{"env":{"SUPABASE_ACCESS_TOKEN":"' + 'sb' + 'p_' + SUPABASE_BODY + '"}} tail', SUPABASE_BODY],
+    ['sentry_token', 'SENTRY_AUTH_TOKEN=' + 'sntr' + 'yu_' + SENTRY_USER_BODY + ' tail', SENTRY_USER_BODY],
+    ['sentry_token', 'sentry-cli sourcemaps upload --auth-token ' + 'sntr' + 'ys_' + SENTRY_ORG_PAYLOAD + '_' + SENTRY_ORG_SECRET + ' tail', SENTRY_ORG_SECRET],
+    ['sentry_token', '[auth]\ntoken=' + 'sntr' + 'ys_' + SENTRY_ORG_PAYLOAD + '_' + SENTRY_ORG_SECRET + ' tail', SENTRY_ORG_PAYLOAD],
+  ])('redacts a %s in %s', (name, input, body) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/ tail$/);
+    expect(result.redacted).not.toContain(body);
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  it.each([
+    'sbp_short',
+    'sntryu_short',
+    'sntrys_short_token',
+    'sbp_' + '0123456789abcdef0123456789abcdef',
+    'sntryu_' + '0123456789abcdef0123456789abcdef',
+    'the sntrys_ prefix',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
+  // Grafana service account / Cloud tokens and Postman API keys; split for
+  // push protection too.
+  const GRAFANA_SA_BODY = 'aBcDeFgHiJkLmNoP' + 'qRsTuVwXyZ012345';
+  const GRAFANA_SA_CHECK = '0a1b' + '2c3d';
+  const GRAFANA_CLOUD_BODY = 'eyJvIjoiMTIzNDU2IiwibiI6InN0YWNr' + 'LWRlcGxveSIsImsiOiJhQmNEZUZnSGlK' + 'a0xtTm9QcVJzVHUifQ==';
+  const POSTMAN_ID = '0123456789abcdef' + '01234567';
+  const POSTMAN_SECRET = '0123456789abcdef0' + '123456789abcdef01';
+  it.each([
+    ['grafana_token', 'export GRAFANA_SERVICE_ACCOUNT_TOKEN=' + 'gl' + 'sa_' + GRAFANA_SA_BODY + '_' + GRAFANA_SA_CHECK + ' tail', GRAFANA_SA_BODY],
+    ['grafana_token', 'curl -H "Authorization: Bearer ' + 'gl' + 'sa_' + GRAFANA_SA_BODY + '_' + GRAFANA_SA_CHECK + '" tail', GRAFANA_SA_BODY],
+    ['grafana_token', 'GRAFANA_CLOUD_TOKEN=' + 'gl' + 'c_' + GRAFANA_CLOUD_BODY + ' tail', GRAFANA_CLOUD_BODY],
+    ['postman_key', 'POSTMAN_API_KEY=' + 'PM' + 'AK-' + POSTMAN_ID + '-' + POSTMAN_SECRET + ' tail', POSTMAN_SECRET],
+    ['postman_key', '{"apiKey": "' + 'PM' + 'AK-' + POSTMAN_ID + '-' + POSTMAN_SECRET + '"} tail', POSTMAN_SECRET],
+  ])('redacts a %s in %s', (name, input, body) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/ tail$/);
+    expect(result.redacted).not.toContain(body);
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  it.each([
+    'glsa_short',
+    'gl' + 'sa_' + 'aBcDeFgHiJkLmNoP' + '_0a1b2c3d',
+    'gl' + 'sa_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ012345' + '_nothexhex',
+    'glc_short',
+    'the glc_ prefix',
+    'PMAK-short',
+    'PM' + 'AK-' + '0123456789abcdef01234567' + '-0123',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
+  // Pulumi access tokens and Doppler personal tokens; split for push
+  // protection too.
+  const PULUMI_BODY = '0123456789abcdef0123' + '456789abcdef01234567';
+  const DOPPLER_BODY = 'aBcDeFgHiJkLmNoPqRsTu' + 'VwXyZ0123456789aBcDeFg';
+  it.each([
+    ['pulumi_token', 'export PULUMI_ACCESS_TOKEN=' + 'pu' + 'l-' + PULUMI_BODY + ' tail', PULUMI_BODY],
+    ['pulumi_token', '{"accessToken": "' + 'pu' + 'l-' + PULUMI_BODY + '"} tail', PULUMI_BODY],
+    ['doppler_token', 'DOPPLER_TOKEN=' + 'dp' + '.pt.' + DOPPLER_BODY + ' tail', DOPPLER_BODY],
+    ['doppler_token', 'doppler configure set token ' + 'dp' + '.pt.' + DOPPLER_BODY + ' tail', DOPPLER_BODY],
+  ])('redacts a %s in %s', (name, input, body) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/ tail$/);
+    expect(result.redacted).not.toContain(body);
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  it.each([
+    'pul-short',
+    'pu' + 'l-' + '0123456789abcdef0123456789abcdef0123456G',
+    'pu' + 'l-' + '0123456789abcdef0123456789abcdef012345678',
+    'dp.pt.short',
+    'dp' + '.pt.' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789aBcDeF',
+    'dp' + '.st.' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789aBcDeFg',
+  ])('leaves %s alone', (input) => {
+    expect(redactSensitive(input, cfg).redacted).toBe(input);
+  });
+
+  // Heroku API keys and Atlassian API tokens; split for push protection too.
+  const HEROKU_BODY = 'aBcDeFgHiJkLmNoPqRsTuVwXyZ01234' + '56789_-aBcDeFgHiJkLmNoPqRsS';
+  const ATLASSIAN_BODY = ('xYz0123456789_-aBcDeFgHiJkLmNoPqRsTuVw' + 'XyZ0123456789').repeat(3) + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ=0A1B2C';
+  it.each([
+    ['heroku_key', 'export HEROKU_API_KEY=' + 'HR' + 'KU-AA' + HEROKU_BODY + ' tail', HEROKU_BODY],
+    ['heroku_key', 'machine api.heroku.com login me@example.com password ' + 'HR' + 'KU-AA' + HEROKU_BODY + ' tail', HEROKU_BODY],
+    ['atlassian_token', 'JIRA_API_TOKEN=' + 'ATA' + 'TT3' + ATLASSIAN_BODY + ' tail', ATLASSIAN_BODY],
+    ['atlassian_token', 'curl -u me@example.com:' + 'ATA' + 'TT3' + ATLASSIAN_BODY + ' tail', ATLASSIAN_BODY],
+  ])('redacts a %s in %s', (name, input, body) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain(`<redacted type='${name}'/>`);
+    expect(result.redacted).toMatch(/ tail$/);
+    expect(result.redacted).not.toContain(body);
+    expect(Object.keys(result.counts)).toEqual([name]);
+  });
+
+  it.each([
+    'HRKU-short',
+    'HR' + 'KU-AA' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789',
+    'HR' + 'KU-BB' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ01234' + '56789_-aBcDeFgHiJkLmNoPqRs',
+    'ATATT3short',
+    'ATA' + 'TT3' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789',
   ])('leaves %s alone', (input) => {
     expect(redactSensitive(input, cfg).redacted).toBe(input);
   });
@@ -692,10 +923,20 @@ describe('redactSensitive generic built-in patterns', () => {
   });
 
   it('stays linear on long whitespace runs (no quadratic lookbehind)', () => {
-    const padded = `password=${' '.repeat(200_000)}AWS_SECRET_ACCESS_KEY${' '.repeat(200_000)}=x`;
-    const started = performance.now();
-    redactSensitive(padded, cfg);
-    expect(performance.now() - started).toBeLessThan(1000);
+    const measure = (padding: number) => {
+      const padded = `password=${' '.repeat(padding)}AWS_SECRET_ACCESS_KEY${' '.repeat(padding)}=x`;
+      const started = performance.now();
+      redactSensitive(padded, cfg);
+      return performance.now() - started;
+    };
+    measure(2_500);
+    const small: number[] = [];
+    const large: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      small.push(measure(12_500));
+      large.push(measure(25_000));
+    }
+    expect(Math.min(...large) / Math.min(...small)).toBeLessThan(3);
   });
 });
 
@@ -742,6 +983,38 @@ describe('redactSensitive custom patterns', () => {
     expect(result.redacted).toContain("<redacted type='ok'/>");
     expect(result.redacted).toContain("<redacted type='aws_access_key'/>");
     expect(result.counts.broken).toBeUndefined();
+  });
+
+  it('warns about an invalid custom regex once, not on every field', () => {
+    _resetRedactionConfigCache();
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const config = {
+        enabled: true,
+        customPatterns: [
+          { name: 'broken', regex: '(unclosed[group' },
+          { name: '', regex: 'nameless' },
+          { name: 'ok', regex: 'here' },
+        ],
+      };
+      for (let i = 0; i < 50; i++) {
+        expect(redactSensitive(`field ${i} here`, config).counts.ok).toBe(1);
+      }
+      const messages = warn.mock.calls.map(call => call[1]);
+      expect(messages.filter(m => m === 'custom pattern "broken" is not a valid regex, so nothing is being redacted for it')).toHaveLength(1);
+      expect(messages.filter(m => m === 'custom pattern has no name, so nothing is being redacted for it')).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      _resetRedactionConfigCache();
+    }
+  });
+
+  it('reuses one compiled custom pattern across calls without carrying match state', () => {
+    _resetRedactionConfigCache();
+    const config = { enabled: true, customPatterns: [{ name: 'tok', regex: 'TOK-[0-9]{4}' }] };
+    expect(redactSensitive('a TOK-1234 b TOK-5678', config).counts.tok).toBe(2);
+    expect(redactSensitive('TOK-0000', config).redacted).toBe("<redacted type='tok'/>");
+    _resetRedactionConfigCache();
   });
 
   it('skips a custom pattern with empty/missing name', () => {
@@ -845,5 +1118,120 @@ describe('loadRedactionConfig', () => {
       CLAUDE_MEM_REDACT_CUSTOM_PATTERNS: '{not valid json',
     }));
     expect(cfg.customPatterns).toEqual([]);
+  });
+});
+
+// A Cookie/Set-Cookie header value is a session credential whatever the cookie
+// is named. The Cowork shim has redacted these since the plugin landed
+// (COOKIE_RE), so the same session text was redacted on its way to cmem.ai and
+// stored verbatim by the local worker.
+describe('cookie header values', () => {
+  const cfg = { enabled: true };
+
+  it.each([
+    ['a Cookie header line',   'Cookie: sessionid=abc123def456ghi789'],
+    ['a lowercase set-cookie', 'set-cookie: sid=Zx9Yw8Vu7Ts6Rq5Po4Nn3Mm2'],
+    ['a JSON-escaped newline', '\\nCookie: sessionid=abc123def456ghi789'],
+  ])('redacts %s', (_label, input) => {
+    const result = redactSensitive(input, cfg);
+    expect(result.redacted).toContain("<redacted type='cookie_header'/>");
+    expect(result.redacted).not.toContain('abc123def456ghi789');
+    expect(result.redacted).not.toContain('Zx9Yw8Vu7Ts6Rq5Po4Nn3Mm2');
+    expect(Object.keys(result.counts)).toEqual(['cookie_header']);
+  });
+
+  it('redacts a JSON header object the same way', () => {
+    const text = JSON.stringify({ headers: { Cookie: 'sessionid=abc123def456ghi789', accept: 'application/json' } });
+    const result = redactSensitive(text, cfg);
+    expect(result.redacted).toContain("<redacted type='cookie_header'/>");
+    expect(result.redacted).not.toContain('abc123def456ghi789');
+  });
+
+  it('keeps the key readable and leaves prose about cookies alone', () => {
+    const result = redactSensitive('Cookie: sessionid=abc123def456ghi789', cfg);
+    expect(result.redacted).toBe("Cookie: <redacted type='cookie_header'/>");
+
+    for (const prose of ['we send a cookie with every request', 'cookie: x', 'cookies: are tasty']) {
+      expect(redactSensitive(prose, cfg).redacted).toBe(prose);
+    }
+  });
+
+  it('can be turned off by name like every other built-in', () => {
+    const result = redactSensitive('Cookie: sessionid=abc123def456ghi789', {
+      enabled: true,
+      disabledBuiltinPatterns: ['cookie_header'],
+    });
+    expect(result.redacted).toBe('Cookie: sessionid=abc123def456ghi789');
+    expect(redactJsonStrings({ headers: { Cookie: 'sessionid=abc123def456ghi789' } }, {
+      enabled: true,
+      disabledBuiltinPatterns: ['cookie_header'],
+    })).toEqual({ headers: { Cookie: 'sessionid=abc123def456ghi789' } });
+  });
+
+  // The worker scans tool output as JSON.stringify(...), where a line break is
+  // the two characters `\n` and a quote is `\"`.
+  it('stops at an escaped line break, so the rest of a stringified response survives', () => {
+    const text = JSON.stringify('Set-Cookie: sid=abc123def\nContent-Type: text/plain\n\nBuild succeeded');
+    const result = redactSensitive(text, cfg);
+    expect(result.redacted).not.toContain('abc123def');
+    expect(JSON.parse(result.redacted)).toBe("Set-Cookie: <redacted type='cookie_header'/>\nContent-Type: text/plain\n\nBuild succeeded");
+  });
+
+  it('redacts a header object that was stringified twice', () => {
+    const text = JSON.stringify(JSON.stringify({ headers: { Cookie: 'sessionid=abc123def456ghi789' } }));
+    const result = redactSensitive(text, cfg);
+    expect(result.redacted).not.toContain('abc123def456ghi789');
+    expect(JSON.parse(JSON.parse(result.redacted))).toEqual({ headers: { Cookie: "<redacted type='cookie_header'/>" } });
+  });
+
+  it('keeps a stringified curl command valid JSON', () => {
+    const text = JSON.stringify('curl -H "Cookie: sessionid=abc123def456ghi789" https://example.com');
+    const result = redactSensitive(text, cfg);
+    expect(result.redacted).not.toContain('abc123def456ghi789');
+    expect(JSON.parse(result.redacted)).toBe(`curl -H "Cookie: <redacted type='cookie_header'/>" https://example.com`);
+  });
+
+  it('pairs Cookie and Set-Cookie keys in structured payloads', () => {
+    const redacted = redactJsonStrings({
+      headers: {
+        Cookie: 'sessionid=abc123def456ghi789',
+        'Set-Cookie': 'sid=Zx9Yw8Vu7Ts6Rq5Po4Nn3Mm2',
+        'set-cookie': ['sid=Aa1Bb2Cc3Dd4', 'csrftoken=Ee5Ff6Gg7Hh8'],
+        accept: 'application/json',
+      },
+    }, { enabled: true });
+    expect(redacted).toEqual({
+      headers: {
+        Cookie: "<redacted type='cookie_header'/>",
+        'Set-Cookie': "<redacted type='cookie_header'/>",
+        'set-cookie': ["<redacted type='cookie_header'/>", "<redacted type='cookie_header'/>"],
+        accept: 'application/json',
+      },
+    });
+  });
+
+  it('leaves no cookie readable when a vendor token sits in the same header', () => {
+    const ghToken = 'ghp_' + 'G'.repeat(36);
+    const header = `Cookie: gh=${ghToken}; sessionid=abc123def456ghi789`;
+    for (const redacted of [
+      redactSensitive(header, cfg).redacted,
+      JSON.stringify(redactJsonStrings({ Cookie: `gh=${ghToken}; sessionid=abc123def456ghi789` }, { enabled: true })),
+    ]) {
+      expect(redacted).not.toContain(ghToken);
+      expect(redacted).not.toContain('abc123def456ghi789');
+    }
+  });
+
+  it('is idempotent: a second pass leaves its own marker alone', () => {
+    for (const input of [
+      'Cookie: sessionid=abc123def456ghi789',
+      JSON.stringify({ headers: { Cookie: 'sessionid=abc123def456ghi789' } }),
+      JSON.stringify('curl -H "Cookie: sessionid=abc123def456ghi789" https://example.com'),
+    ]) {
+      const once = redactSensitive(input, cfg).redacted;
+      const twice = redactSensitive(once, cfg);
+      expect(twice.redacted).toBe(once);
+      expect(twice.counts).toEqual({});
+    }
   });
 });

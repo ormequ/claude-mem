@@ -27,21 +27,27 @@ export class HybridSearchStrategy {
     sessions: SessionSummarySearchResult[];
     usedChroma: boolean;
   }> {
-    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, offset, project, projects, platformSource, dateRange, orderBy, isFolder } = options;
+    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, offset, project, projects, platformSource, dateRange, orderBy, isFolder, hasToolError } = options;
     // The keys SearchManager scopes by, resolved once: the SQLite lookup that
     // decides which rows match the file, the Chroma ranking and the hydration
     // all read the same projects.
     const readKeys = projectReadKeysFor(this.sessionStore, project, projects);
     const projectScope = readKeys.length > 0 ? { projects: readKeys } : {};
-    const filterOptions = { limit, offset, ...projectScope, platformSource, dateRange, orderBy, isFolder };
+    const filterOptions = {
+      limit, offset, ...projectScope, platformSource, dateRange, orderBy, isFolder,
+      ...(hasToolError === true ? { hasToolError: true } : {}),
+    };
 
     logger.debug('SEARCH', 'HybridSearchStrategy: findByFile', { filePath });
 
     const metadataResults = this.sessionSearch.findByFile(filePath, filterOptions);
     const sessions = metadataResults.sessions;
 
-    if (metadataResults.observations.length === 0) {
-      return { observations: [], sessions, usedChroma: false };
+    // SQLite already selected the requested date-ordered page. Its rows and
+    // order cannot benefit from semantic ranking, so do not make this lookup
+    // wait for (or fail with) an unrelated embedding service.
+    if (metadataResults.observations.length === 0 || orderBy === 'date_asc' || orderBy === 'date_desc') {
+      return { observations: metadataResults.observations, sessions, usedChroma: false };
     }
 
     const ids = metadataResults.observations.map(obs => obs.id);
@@ -66,8 +72,10 @@ export class HybridSearchStrategy {
     const rankedIds = this.intersectWithRanking(metadataIds, chromaResults.ids);
 
     if (rankedIds.length > 0) {
+      const rankedSet = new Set(rankedIds);
       for (const id of metadataIds) {
-        if (!rankedIds.includes(id)) {
+        if (!rankedSet.has(id)) {
+          rankedSet.add(id);
           rankedIds.push(id);
         }
       }
@@ -77,10 +85,12 @@ export class HybridSearchStrategy {
         orderBy: dateOrder ?? 'relevance',
         limit: options.limit,
         ...(options.readKeys.length > 0 ? { projects: options.readKeys } : {}),
-        platformSource: options.platformSource
+        platformSource: options.platformSource,
+        omitMetadata: true
       });
       if (!dateOrder) {
-        observations.sort((a, b) => rankedIds.indexOf(a.id) - rankedIds.indexOf(b.id));
+        const rankById = new Map(rankedIds.map((id, index) => [id, index]));
+        observations.sort((a, b) => (rankById.get(a.id) ?? -1) - (rankById.get(b.id) ?? -1));
       }
 
       return { observations, sessions, usedChroma: true };
@@ -123,9 +133,11 @@ export class HybridSearchStrategy {
   private intersectWithRanking(metadataIds: number[], chromaIds: number[]): number[] {
     const metadataSet = new Set(metadataIds);
     const rankedIds: number[] = [];
+    const seen = new Set<number>();
 
     for (const chromaId of chromaIds) {
-      if (metadataSet.has(chromaId) && !rankedIds.includes(chromaId)) {
+      if (metadataSet.has(chromaId) && !seen.has(chromaId)) {
+        seen.add(chromaId);
         rankedIds.push(chromaId);
       }
     }

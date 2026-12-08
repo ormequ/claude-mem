@@ -38,8 +38,10 @@ import type { PushOp } from "./do/SyncHub";
 import {
 	DEVICE_LIMIT_ERROR,
 	INVALID_OPS_PREFIX,
+	PROJECTION_LEASE_MIN_REMAINING_MS,
 	PROJECTION_LEASE_MS,
 	PROJECTION_ERROR_PREFIX,
+	SOCKET_AUTH_DEADLINE_HEADER,
 	SyncHub,
 } from "./do/SyncHub";
 import { readKillSwitch, SYNC_MODE_HEADER, SYNC_MODE_POLL } from "./kill-switch";
@@ -107,9 +109,11 @@ export const POLL_PUSH_DRAIN_MAX_PAGES = 8;
  * Pro declares a 60-second maximum duration. Abort the complete response-body
  * read at 45 seconds while the Hub holds a 90-second fencing lease:
  * Hub abort (45s) < Pro platform ceiling (60s) < Hub lease (90s).
+ * getProjectionPage can hand out a page with only
+ * PROJECTION_LEASE_MIN_REMAINING_MS (85s) left, so the abort must also fit inside that.
  */
-if (PROJECTION_FETCH_TIMEOUT_MS >= PROJECTION_LEASE_MS) {
-	throw new Error("projection fetch timeout must be strictly shorter than the Hub lease");
+if (PROJECTION_FETCH_TIMEOUT_MS >= PROJECTION_LEASE_MIN_REMAINING_MS) {
+	throw new Error("projection fetch timeout must be strictly shorter than the Hub lease left on a page");
 }
 
 const encoder = new TextEncoder();
@@ -170,21 +174,29 @@ const STORE_RETRY_AFTER_SECONDS = "5";
  * When FORWARD_ORIGIN is a non-empty origin, every fetch — including
  * WebSocket upgrades — is proxied there unchanged. The Worker then touches
  * zero Durable Objects and zero KV. Empty / unset keeps the DO path.
+ *
+ * The target must be https://, matching `sync-api`'s `parseForwardOrigin`.
+ * Plain http:// is accepted only for a loopback host, where there is no wire
+ * to protect. A configured value that cannot be used is an error, not an
+ * unset one: the Worker copies the incoming headers — including the internal
+ * projector's Authorization — onto that request, so silently falling back to
+ * the Durable Object path would split a deployment without saying so.
  */
+const LOOPBACK_FORWARD_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 export function resolveForwardOrigin(raw: string | undefined | null): string | null {
 	const origin = (raw ?? "").trim().replace(/\/+$/, "");
 	if (origin.length === 0) return null;
+	let parsed: URL;
 	try {
-		const parsed = new URL(origin);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-		if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") {
-			// Accept a bare origin only; strip accidental path/query/hash.
-			return `${parsed.protocol}//${parsed.host}`;
-		}
-		return `${parsed.protocol}//${parsed.host}`;
+		parsed = new URL(origin);
 	} catch {
-		return null;
+		throw new Error("FORWARD_ORIGIN is not a valid URL");
 	}
+	const isLoopbackHttp = parsed.protocol === "http:" && LOOPBACK_FORWARD_HOSTNAMES.has(parsed.hostname);
+	if (parsed.protocol !== "https:" && !isLoopbackHttp) {
+		throw new Error("FORWARD_ORIGIN must use https:// (http:// only for loopback hosts)");
+	}
+	return `${parsed.protocol}//${parsed.host}`;
 }
 
 export function rewriteForwardUrl(request: Request, origin: string): URL {
@@ -197,6 +209,21 @@ export function rewriteForwardUrl(request: Request, origin: string): URL {
 
 export function buildForwardRequest(request: Request, origin: string): Request {
 	return new Request(rewriteForwardUrl(request, origin), request);
+}
+
+/**
+ * Forward-mode fetches mirror the Bun sync API: a redirect from the forward
+ * origin is returned to the caller, never followed, so a 3xx cannot move an
+ * authenticated request to a host the operator did not configure.
+ */
+export const FORWARD_FETCH_INIT: RequestInit = { redirect: "manual" };
+
+export function fetchForward(
+	request: Request,
+	origin: string,
+	fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+	return fetchImpl(buildForwardRequest(request, origin), FORWARD_FETCH_INIT);
 }
 
 /** Unguarded DO failures used to become uncaught exceptions (quota / rows-read). */
@@ -212,6 +239,12 @@ interface AuthOk {
 	userId: string;
 	deviceId: string | null;
 	deviceName: string | null;
+	/**
+	 * Epoch ms at which the verdict backing this request expires. A fresh
+	 * verdict expires with the TTL that was just cached; a cached one expires
+	 * with the cache entry that authorized it — never with a newly minted TTL.
+	 */
+	authExpiresAtMs: number;
 }
 
 interface AuthFail {
@@ -229,7 +262,14 @@ export interface AuthDependencies {
 }
 
 interface MemoryVerdict {
+	/** The verdict's own expiry: the deadline a socket may be authorized for. */
 	expiresAtMs: number;
+	/**
+	 * When this memo must fall back to KV. For a verdict this isolate verified
+	 * that is its expiry; for a KV hit it is the short re-read hint, which must
+	 * never shorten the verdict itself.
+	 */
+	refreshAtMs: number;
 }
 
 /** Per-isolate positive verdicts. Avoids a KV write on every miss this isolate can already serve. */
@@ -248,16 +288,27 @@ export const VERDICT_MEMORY_MAX_ENTRIES = 10_000;
 const MEMORY_KV_HINT_SECONDS = 60;
 
 function readVerdictMemory(cacheKey: string, nowMs = Date.now()): boolean {
+	return readVerdictMemoryExpiry(cacheKey, nowMs) !== null;
+}
+
+/** The memoized verdict's own expiry, or null when the memo owes a KV re-read. */
+function readVerdictMemoryExpiry(cacheKey: string, nowMs = Date.now()): number | null {
 	const entry = verdictMemory.get(cacheKey);
-	if (!entry) return false;
-	if (entry.expiresAtMs <= nowMs) {
+	if (!entry) return null;
+	if (entry.refreshAtMs <= nowMs) {
 		verdictMemory.delete(cacheKey);
-		return false;
+		return null;
 	}
-	return true;
+	return entry.expiresAtMs;
 }
 
 function writeVerdictMemory(cacheKey: string, ttlSeconds: number, nowMs = Date.now()): void {
+	// This isolate verified the verdict itself, so nothing in KV can undercut it
+	// before it expires: the refresh point is the expiry.
+	writeVerdictMemoryAt(cacheKey, nowMs + ttlSeconds * 1_000, nowMs + ttlSeconds * 1_000);
+}
+
+function writeVerdictMemoryAt(cacheKey: string, expiresAtMs: number, refreshAtMs = expiresAtMs): void {
 	// Re-inserting moves the key to the end, so the FIFO eviction below drops
 	// the verdict that has gone longest without a refresh.
 	verdictMemory.delete(cacheKey);
@@ -265,7 +316,18 @@ function writeVerdictMemory(cacheKey: string, ttlSeconds: number, nowMs = Date.n
 		const oldestKey = verdictMemory.keys().next().value;
 		if (oldestKey !== undefined) verdictMemory.delete(oldestKey);
 	}
-	verdictMemory.set(cacheKey, { expiresAtMs: nowMs + ttlSeconds * 1_000 });
+	verdictMemory.set(cacheKey, { expiresAtMs, refreshAtMs });
+}
+
+/**
+ * A positive verdict is cached as its own expiry in epoch ms. Anything else
+ * (the bare "1" older deployments wrote, or a torn value) carries no expiry,
+ * so it can neither authorize a socket deadline nor be trusted as a verdict.
+ */
+function parseVerdictExpiryMs(raw: string | null): number | null {
+	if (raw === null || !/^[1-9][0-9]*$/.test(raw)) return null;
+	const value = Number(raw);
+	return Number.isSafeInteger(value) ? value : null;
 }
 
 function deleteVerdictMemory(cacheKey: string): void {
@@ -285,22 +347,63 @@ export function __verdictMemorySizeForTests(): number {
 /** Tests only: exercise the memo's write/read paths without a KV binding. */
 export { writeVerdictMemory, readVerdictMemory };
 
+// The verify endpoint receives the caller's `Authorization: Bearer <token>`,
+// so it gets the same rule as the other deployment URLs: https, or http only
+// for a loopback host, with no query, fragment or credentials. A malformed
+// value is a configuration fault, never a URL to send a token to.
+const LOOPBACK_VERIFY_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function tokenVerifyUrl(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return null;
+	}
+	const loopbackHttp = parsed.protocol === "http:" && LOOPBACK_VERIFY_HOSTNAMES.has(parsed.hostname);
+	if (parsed.protocol !== "https:" && !loopbackHttp) return null;
+	if (parsed.search !== "" || parsed.hash !== "" || parsed.username !== "" || parsed.password !== "") return null;
+	return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
 export function defaultAuthDependencies(env: Env): AuthDependencies {
 	return {
 		async readCachedVerdict(cacheKey) {
-			if (readVerdictMemory(cacheKey)) return "1";
+			const memoExpiry = readVerdictMemoryExpiry(cacheKey);
+			if (memoExpiry !== null) return String(memoExpiry);
 			const stored = await env.AUTH_CACHE.get(cacheKey);
-			if (stored === "1") {
-				writeVerdictMemory(cacheKey, MEMORY_KV_HINT_SECONDS);
+			if (stored === null) return null;
+			const expiresAtMs = parseVerdictExpiryMs(stored);
+			if (expiresAtMs === null) {
+				// A verdict written before deadlines existed (the bare "1") has no
+				// expiry to bound a socket with. Drop it and verify upstream, which
+				// rewrites the key with one.
+				await env.AUTH_CACHE.delete(cacheKey);
+				return null;
 			}
-			return stored;
+			const now = Date.now();
+			if (expiresAtMs <= now) {
+				await env.AUTH_CACHE.delete(cacheKey);
+				return null;
+			}
+			// Re-read KV after at most the hint (another isolate may have revoked
+			// it), but keep the verdict's own expiry as the deadline it grants.
+			writeVerdictMemoryAt(
+				cacheKey,
+				expiresAtMs,
+				Math.min(expiresAtMs, now + MEMORY_KV_HINT_SECONDS * 1_000),
+			);
+			return String(expiresAtMs);
 		},
 		async cacheVerifiedVerdict(cacheKey, ttlSeconds) {
 			// A live isolate memo means a concurrent miss already verified and
 			// wrote KV. Do not refresh the key — that was the 60s rewrite bill.
 			if (readVerdictMemory(cacheKey)) return;
-			writeVerdictMemory(cacheKey, ttlSeconds);
-			await env.AUTH_CACHE.put(cacheKey, "1", { expirationTtl: ttlSeconds });
+			const expiresAtMs = Date.now() + ttlSeconds * 1_000;
+			writeVerdictMemoryAt(cacheKey, expiresAtMs);
+			await env.AUTH_CACHE.put(cacheKey, String(expiresAtMs), { expirationTtl: ttlSeconds });
 		},
 		async invalidateCachedVerdict(cacheKey) {
 			deleteVerdictMemory(cacheKey);
@@ -425,14 +528,32 @@ export async function authenticateRequest(
 		// becomes a cache miss and still requires the upstream verifier to pass.
 		dependencies.logCacheFailure("get", error);
 	}
-	if (cached === "1") {
-		return { ok: true, userId, deviceId, deviceName };
+	if (cached !== null) {
+		// Authorize for exactly as long as the cached verdict was granted: the
+		// deadline is that verdict's own expiry, never a freshly minted TTL. A
+		// value that is not an expiry is not a verdict, so it falls through to
+		// the verifier rather than authorizing anything.
+		const cachedExpiryMs = parseVerdictExpiryMs(cached);
+		if (cachedExpiryMs !== null) {
+			return {
+				ok: true,
+				userId,
+				deviceId,
+				deviceName,
+				authExpiresAtMs: cachedExpiryMs,
+			};
+		}
+	}
+
+	const verifyUrl = tokenVerifyUrl(env.TOKEN_VERIFY_URL ?? "");
+	if (verifyUrl === null) {
+		return { ok: false, response: errorResponse(503, "TOKEN_VERIFY_URL is not a valid https endpoint") };
 	}
 
 	let verifyRes: Response;
 	try {
 		verifyRes = await dependencies.verifyToken(
-			new Request(env.TOKEN_VERIFY_URL, {
+			new Request(verifyUrl, {
 				method: "GET",
 				headers: {
 					Authorization: `Bearer ${token}`,
@@ -464,14 +585,16 @@ export async function authenticateRequest(
 		// a newly-revoked token lingers at most AUTH_CACHE_TTL (default 15m,
 		// max 60m); a newly-issued token is never wrongly rejected; a forged
 		// pair is never pinned.
+		const cacheTtl = cacheTtlSeconds(env);
+		const authExpiresAtMs = Date.now() + cacheTtl * 1_000;
 		try {
-			await dependencies.cacheVerifiedVerdict(cacheKey, cacheTtlSeconds(env));
+			await dependencies.cacheVerifiedVerdict(cacheKey, cacheTtl);
 		} catch (error) {
 			// A verified request must not fail because the positive-verdict cache
 			// could not be populated. The next request will verify upstream again.
 			dependencies.logCacheFailure("put", error);
 		}
-		return { ok: true, userId, deviceId, deviceName };
+		return { ok: true, userId, deviceId, deviceName, authExpiresAtMs };
 	}
 	if (verifyRes.status === 401 || verifyRes.status === 403 || verifyRes.status === 402) {
 		// The only revocation signal this Worker sees: upstream rejected the
@@ -548,6 +671,7 @@ async function handlePushOps(
 		// never lies with a lagged 200 and never starts a waitUntil loop.
 		const projection = await drainProjection(env, userId, result.head_seq, {
 			...(options.pollMode ? { maxPages: POLL_PUSH_DRAIN_MAX_PAGES } : {}),
+			clientSignal: request.signal,
 		});
 		if (projection.ok && decimalAtLeast(projection.projectedSeq, result.head_seq)) {
 			return json(200, { ...result, projected_seq: projection.projectedSeq });
@@ -561,13 +685,17 @@ async function handlePushOps(
 				projected_seq: projection.projectedSeq,
 			});
 		}
-		return json(projection.httpStatus, {
+		const failure = json(projection.httpStatus, {
 			error: projection.error,
 			durable: true,
 			retryable: projection.retryable,
 			head_seq: result.head_seq,
 			projected_seq: projection.projectedSeq,
 		});
+		if (projection.retryAfterSeconds !== undefined) {
+			failure.headers.set("Retry-After", String(projection.retryAfterSeconds));
+		}
+		return failure;
 	} catch (e) {
 		return mapHubError(e);
 	}
@@ -621,9 +749,23 @@ async function handleGetStatus(
 	}
 }
 
-function hasInternalCredential(request: Request, env: Env): boolean {
+/**
+ * The Authorization header is caller-controlled and gates every internal
+ * route, so compare it without leaking the secret through timing. Hashing
+ * both sides gives equal-length inputs, which crypto.subtle.timingSafeEqual
+ * requires (it throws on a length mismatch). Same shape as sync-api's
+ * hasInternalCredential, with Web Crypto because this Worker has no node:crypto.
+ */
+export async function hasInternalCredential(request: Request, env: Env): Promise<boolean> {
 	const secret = env.CMEM_INTERNAL_PROJECTOR_SECRET ?? "";
-	return secret.length > 0 && request.headers.get("Authorization") === `Bearer ${secret}`;
+	if (secret.length === 0) return false;
+	const header = request.headers.get("Authorization");
+	if (header === null) return false;
+	const [provided, expected] = await Promise.all([
+		crypto.subtle.digest("SHA-256", encoder.encode(header)),
+		crypto.subtle.digest("SHA-256", encoder.encode(`Bearer ${secret}`)),
+	]);
+	return crypto.subtle.timingSafeEqual(provided, expected);
 }
 
 function exactKeys(record: Record<string, unknown>, expected: string[]): boolean {
@@ -640,7 +782,7 @@ async function readInternalBody(request: Request): Promise<Record<string, unknow
 }
 
 async function handleMetadataRead(request: Request, env: Env): Promise<Response> {
-	if (!hasInternalCredential(request, env)) return errorResponse(401, "invalid internal credential");
+	if (!(await hasInternalCredential(request, env))) return errorResponse(401, "invalid internal credential");
 	const body = await readInternalBody(request);
 	if (
 		body === null
@@ -666,7 +808,7 @@ async function handleMetadataRead(request: Request, env: Env): Promise<Response>
  * deliberately NOT touched by a reset.
  */
 async function handleHubReset(request: Request, env: Env): Promise<Response> {
-	if (!hasInternalCredential(request, env)) return errorResponse(401, "invalid internal credential");
+	if (!(await hasInternalCredential(request, env))) return errorResponse(401, "invalid internal credential");
 	const body = await readInternalBody(request);
 	if (
 		body === null
@@ -686,7 +828,7 @@ async function handleHubReset(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleDeviceRename(request: Request, env: Env): Promise<Response> {
-	if (!hasInternalCredential(request, env)) return errorResponse(401, "invalid internal credential");
+	if (!(await hasInternalCredential(request, env))) return errorResponse(401, "invalid internal credential");
 	const body = await readInternalBody(request);
 	if (
 		body === null
@@ -738,6 +880,31 @@ interface DrainFailure {
 	projectedSeq: string;
 	httpStatus: 409 | 503;
 	retryable: boolean;
+	/**
+	 * Whole seconds until the incumbent lease expires. Set for
+	 * `projection_busy` only, the one failure whose wait the Hub knows.
+	 */
+	retryAfterSeconds?: number;
+}
+
+const PROJECTION_RETRY_AFTER_MAX_SECONDS = Math.ceil(PROJECTION_LEASE_MS / 1000);
+
+/** Whole-second Retry-After for a busy lease, clamped to (0, the lease length]. */
+function leaseRetryAfterSeconds(retryAfterMs: number | undefined): number {
+	if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) {
+		return PROJECTION_RETRY_AFTER_MAX_SECONDS;
+	}
+	return Math.min(PROJECTION_RETRY_AFTER_MAX_SECONDS, Math.max(1, Math.ceil(retryAfterMs / 1000)));
+}
+
+function clientDisconnected(projectedSeq: string): DrainFailure {
+	return {
+		ok: false,
+		error: "projection_client_disconnected",
+		projectedSeq,
+		httpStatus: 503,
+		retryable: true,
+	};
 }
 
 type DrainResult = DrainSuccess | DrainFailure;
@@ -804,6 +971,13 @@ export interface ProjectionDrainDependencies {
 	now?: () => number;
 	/** Optional page budget. Omitted client-triggered drains still reach target. */
 	maxPages?: number;
+	/**
+	 * The inbound request's signal; it aborts when the client stops waiting.
+	 * Checked only before the lease is taken and between pages, where no
+	 * upstream request can still be in flight, so a departed client never
+	 * shortens the fence around an ambiguous in-flight projection.
+	 */
+	clientSignal?: AbortSignal;
 }
 
 function projectionNow(dependencies: ProjectionDrainDependencies): number | undefined {
@@ -816,7 +990,7 @@ function projectionNow(dependencies: ProjectionDrainDependencies): number | unde
  *
  * RPC budget (deliberate): one getProjectionState, one acquire, then per page
  * getProjectionPage + advanceProjectionCheckpoint. acquire already returns
- * projected_seq, getProjectionPage already renews the 90s lease, and
+ * projected_seq, getProjectionPage keeps at least 85s on the 90s lease, and
  * advance returns the new checkpoint — extra getProjectionState /
  * heartbeatProjectionLease round-trips were waking SQLite DOs for no
  * fencing value.
@@ -859,6 +1033,11 @@ export async function drainProjection(
 			retryable: true,
 		};
 	}
+	if (dependencies.clientSignal?.aborted) {
+		// Nobody is waiting and nothing is leased yet: taking a lease for a
+		// departed client would only make the next push answer projection_busy.
+		return clientDisconnected(state.projected_seq);
+	}
 	const acquiredAt = projectionNow(dependencies);
 	const lease = acquiredAt === undefined
 		? await stub.acquireProjectionLease(targetSeq)
@@ -879,11 +1058,17 @@ export async function drainProjection(
 			projectedSeq: lease.projected_seq,
 			httpStatus: 503,
 			retryable: true,
+			retryAfterSeconds: leaseRetryAfterSeconds(lease.retry_after_ms),
 		};
 	}
 
 	const token = lease.lease_token;
-	let releaseLeaseEarly = false;
+	// The lease is kept past this drain only while a sent request's outcome is
+	// unknown (set false just before each fetch). Until the first fetch nothing
+	// is in flight, so a local terminal failure (an empty or oversize page, a
+	// thrown store error, a departed client) hands the lease straight to the
+	// next push instead of answering projection_busy for the full lease.
+	let releaseLeaseEarly = true;
 	let projectedPages = 0;
 	let projectedSeq = lease.projected_seq;
 	try {
@@ -891,6 +1076,12 @@ export async function drainProjection(
 			if (decimalAtLeast(projectedSeq, targetSeq)) {
 				releaseLeaseEarly = true;
 				return { ok: true, projectedSeq };
+			}
+			if (dependencies.clientSignal?.aborted) {
+				// Between pages the previous page either checkpointed or never
+				// started, so nothing upstream can still be applying. Pages already
+				// checkpointed stay; the lease goes straight to the next push.
+				return clientDisconnected(projectedSeq);
 			}
 			const pageAt = projectionNow(dependencies);
 			const page = pageAt === undefined
@@ -934,9 +1125,9 @@ export async function drainProjection(
 					retryable: true,
 				};
 			}
-			// getProjectionPage already renews the 90s fencing lease. A second
-			// heartbeat RPC here was waking the SQLite DO again for no extra
-			// fencing: Hub abort (45s) is already strictly inside that window.
+			// getProjectionPage hands out every page with at least 85s left on the
+			// 90s fencing lease. A second heartbeat RPC here was waking the SQLite
+			// DO again for no extra fencing: Hub abort (45s) is strictly inside that.
 			// From this point until a deterministic response/checkpoint outcome,
 			// the upstream may still be applying the request even if our fetch
 			// rejects. Never let a successor overlap that ambiguous predecessor.
@@ -1065,8 +1256,7 @@ function decimalAtLeast(left: string, right: string): boolean {
 }
 
 async function handleRepairDrain(request: Request, env: Env): Promise<Response> {
-	const expected = `Bearer ${env.CMEM_INTERNAL_PROJECTOR_SECRET ?? ""}`;
-	if (!env.CMEM_INTERNAL_PROJECTOR_SECRET || request.headers.get("Authorization") !== expected) {
+	if (!(await hasInternalCredential(request, env))) {
 		return errorResponse(401, "invalid internal projector credential");
 	}
 	let body: unknown;
@@ -1126,9 +1316,16 @@ async function handleRepairDrain(request: Request, env: Env): Promise<Response> 
 
 export default {
 	async fetch(request, env, _ctx): Promise<Response> {
-		const forwardOrigin = resolveForwardOrigin(env.FORWARD_ORIGIN);
+		let forwardOrigin: string | null;
+		try {
+			forwardOrigin = resolveForwardOrigin(env.FORWARD_ORIGIN);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			console.error("sync-hub forward mode is misconfigured:", message);
+			return errorResponse(500, `sync_hub_misconfigured: ${message}`);
+		}
 		if (forwardOrigin !== null) {
-			return fetch(buildForwardRequest(request, forwardOrigin));
+			return fetchForward(request, forwardOrigin);
 		}
 
 		const url = new URL(request.url);
@@ -1204,8 +1401,13 @@ export default {
 				return refusal;
 			}
 			const stub = env.SYNC_HUB.getByName(auth.userId);
+			// The socket must stop receiving content when the verdict that
+			// authorized it lapses, so hand the DO the deadline (the verdict's own
+			// expiry) with the upgrade it accepts.
+			const upgradeRequest = new Request(request);
+			upgradeRequest.headers.set(SOCKET_AUTH_DEADLINE_HEADER, String(auth.authExpiresAtMs));
 			try {
-				return await stub.fetch(request);
+				return await stub.fetch(upgradeRequest);
 			} catch (error) {
 				return retryableStoreUnavailable("websocket upgrade", error);
 			}

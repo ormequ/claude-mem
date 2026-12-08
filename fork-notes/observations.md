@@ -126,6 +126,10 @@ one fork-owned module. Rationale and measurements live in
   The mode id comes from settings, not `mode.name`, which is a display string that differs per
   translation override. Not done: the embedder version tag — it belongs at the Chroma sync
   site and has no pending change to catch now that both sides are English.
+- **Viewer kinds for `finding` / `failed_attempt`** (v17.2 merge). Upstream's
+  `tests/viewer/category.test.ts` requires every code-mode type to be a filterable viewer kind, so
+  both are in `KNOWN_OBSERVATION_TYPES` (`src/ui/memory-search-contract.ts`), `CATEGORY_ORDER`,
+  `KIND_LOOK` (`RecordKind.tsx`) and the six `viewer-*.ts` locales. Before, they rendered as Other.
 - **Type unions widened** in `src/types/database.ts`, `src/services/sqlite/types.ts`,
   `src/services/worker/knowledge/types.ts` (one line each). They listed 6 types and had been
   stale since `security_alert` / `security_note` shipped; they are type hints only, runtime

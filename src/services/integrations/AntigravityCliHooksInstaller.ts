@@ -1,8 +1,8 @@
 
 import path from 'path';
 import { homedir } from 'os';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { execSync } from 'child_process';
+import { existsSync, readFileSync, mkdirSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { logger } from '../../utils/logger.js';
 import {
   getWorkerServiceAbsolutePath as findWorkerServicePath,
@@ -13,6 +13,7 @@ import { writeMcpJsonConfig, PLACEHOLDER_CONTEXT } from './McpIntegrations.js';
 import { readJsonSafe } from '../../utils/json-utils.js';
 import { findContextBlockRange, injectContextIntoMarkdownFile } from '../../utils/context-injection.js';
 import { ANTIGRAVITY_HOOK_TIMEOUT_MS } from '../../shared/host-hook-limits.js';
+import { parseJsonWithBom, writeJsonFileAtomic, writeTextFileAtomic } from '../../shared/atomic-json.js';
 
 // agy hook schema (builtin `agy-customizations/docs/hooks.md`): each top-level
 // key of hooks.json is a hook NAME, mapping to an object of event keys. Only
@@ -144,15 +145,57 @@ const ANTIGRAVITY_EVENT_TO_INTERNAL_EVENT: Record<string, string> = {
   'Stop': 'summarize',
 };
 
+/**
+ * `powershell.exe` by absolute path first: a project directory on PATH could
+ * otherwise shadow it (same reasoning as the launcher's own resolver).
+ */
+function windowsPowerShellPath(): string {
+  const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT ?? process.env.windir;
+  return systemRoot
+    ? `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+    : 'powershell.exe';
+}
+
+/**
+ * The 8.3 short form of a Windows path, or null when Windows has none (8.3
+ * generation disabled) or PowerShell cannot be run. The path travels in the
+ * environment, so nothing in it is re-read as command syntax.
+ */
+function windowsShortPath(filePath: string): string | null {
+  try {
+    const shortPath = execFileSync(
+      windowsPowerShellPath(),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        '(New-Object -ComObject Scripting.FileSystemObject).GetFile($env:CLAUDE_MEM_ANTIGRAVITY_PATH).ShortPath'],
+      {
+        encoding: 'utf-8',
+        env: { ...process.env, CLAUDE_MEM_ANTIGRAVITY_PATH: filePath },
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      },
+    ).trim();
+    return shortPath || null;
+  } catch (error) {
+    if (error instanceof Error) {
+      logger.error('WORKER', 'Failed to resolve Windows 8.3 short path', { path: filePath }, error);
+    }
+    return null;
+  }
+}
+
 // `agy` splits a hook command string on spaces and does NOT strip quotes, so a
 // quoted path makes bun receive a literal `"C:/path/bun"` argument and fail
 // with "File not found" (verified on a live install — quoted paths broke every
 // hook with exit status 1). On Windows, a space inside the path can't be
 // quoted away either, so resolve the 8.3 short path to remove the space; if 8.3
 // generation is disabled we fall back to the raw path with a warning rather
-// than blocking the install. `%I`, not `%~I`: this runs at the cmd command
-// line, where `%~I` is a syntax error ("%~I was unexpected at this time"),
-// so every lookup failed and paths with spaces were never shortened.
+// than blocking the install.
+//
+// The lookup passes the path through the environment, never into a command
+// string. `cmd.exe`'s `for %I in ("<path>")` re-read the path as a command and
+// expanded a `%VAR%` inside it, so a folder named `with space %CD%` resolved to
+// a different path. The launcher's own 8.3 lookup
+// (src/launcher/install-launcher.ts) already does it this way.
 // Exported for tests.
 export function toSpaceFreePath(filePath: string): string {
   if (!filePath.includes(' ')) return filePath;
@@ -164,17 +207,8 @@ export function toSpaceFreePath(filePath: string): string {
     );
     return filePath;
   }
-  try {
-    const shortPath = execSync(
-      `for %I in ("${filePath}") do @echo %~sI`,
-      { shell: 'cmd.exe', encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] },
-    ).trim();
-    if (shortPath && !shortPath.includes(' ')) return shortPath;
-  } catch (error) {
-    if (error instanceof Error) {
-      logger.error('WORKER', 'Failed to resolve Windows 8.3 short path', { path: filePath }, error);
-    }
-  }
+  const shortPath = windowsShortPath(filePath);
+  if (shortPath && !shortPath.includes(' ')) return shortPath;
   console.warn(
     `  WARNING: Antigravity CLI hook path contains spaces and 8.3 short-path\n` +
     `  resolution failed: ${filePath}\n` +
@@ -242,7 +276,7 @@ function readAntigravitySettings(): AntigravitySettingsJson {
 
   const content = readFileSync(GEMINI_SETTINGS_PATH, 'utf-8');
   try {
-    return JSON.parse(content) as AntigravitySettingsJson;
+    return parseJsonWithBom<AntigravitySettingsJson>(content);
   } catch (error) {
     if (error instanceof Error) {
       logger.error('WORKER', 'Corrupt JSON in Antigravity CLI (shared Gemini) settings', { path: GEMINI_SETTINGS_PATH }, error);
@@ -255,7 +289,7 @@ function readAntigravitySettings(): AntigravitySettingsJson {
 
 function writeAntigravitySettings(settings: AntigravitySettingsJson): void {
   mkdirSync(GEMINI_CONFIG_DIR, { recursive: true });
-  writeFileSync(GEMINI_SETTINGS_PATH, JSON.stringify(settings, null, 2) + '\n');
+  writeJsonFileAtomic(GEMINI_SETTINGS_PATH, settings);
 }
 
 // Read the standalone `hooks.json` agy loads. Returns the whole file (named
@@ -263,30 +297,35 @@ function writeAntigravitySettings(settings: AntigravitySettingsJson): void {
 // unparseable) content throws so we never clobber a user's hand-edited hooks.
 // The on-disk value may still be the legacy event-keyed shape; callers migrate
 // or strip that via stripLegacyEventHooks().
-function readAntigravityHooksConfig(): AntigravityHooksConfig {
-  if (!existsSync(GEMINI_HOOKS_CONFIG_PATH)) {
+function readAntigravityHooksConfig(
+  hooksConfigPath: string = GEMINI_HOOKS_CONFIG_PATH,
+): AntigravityHooksConfig {
+  if (!existsSync(hooksConfigPath)) {
     return {};
   }
-  const content = readFileSync(GEMINI_HOOKS_CONFIG_PATH, 'utf-8');
+  const content = readFileSync(hooksConfigPath, 'utf-8');
   if (!content.trim()) {
     return {};
   }
   try {
-    return JSON.parse(content) as AntigravityHooksConfig;
+    return parseJsonWithBom<AntigravityHooksConfig>(content);
   } catch (error) {
     logger.error(
       'WORKER',
       'Corrupt JSON in Antigravity CLI hooks config',
-      { path: GEMINI_HOOKS_CONFIG_PATH },
+      { path: hooksConfigPath },
       error instanceof Error ? error : new Error(String(error)),
     );
-    throw new Error(`Corrupt JSON in ${GEMINI_HOOKS_CONFIG_PATH}, refusing to overwrite user hooks`);
+    throw new Error(`Corrupt JSON in ${hooksConfigPath}, refusing to overwrite user hooks`);
   }
 }
 
-function writeAntigravityHooksConfig(hooksConfig: AntigravityHooksConfig): void {
-  mkdirSync(path.dirname(GEMINI_HOOKS_CONFIG_PATH), { recursive: true });
-  writeFileSync(GEMINI_HOOKS_CONFIG_PATH, JSON.stringify(hooksConfig, null, 2) + '\n');
+function writeAntigravityHooksConfig(
+  hooksConfig: AntigravityHooksConfig,
+  hooksConfigPath: string = GEMINI_HOOKS_CONFIG_PATH,
+): void {
+  mkdirSync(path.dirname(hooksConfigPath), { recursive: true });
+  writeJsonFileAtomic(hooksConfigPath, hooksConfig);
 }
 
 // Merge claude-mem's named hook into an existing hooks.json, preserving other
@@ -366,6 +405,95 @@ export function mergeHooksIntoConfig(
   return config;
 }
 
+// A PreInvocation handler is stale when it still routes to `context` — the
+// pre-#4911 mapping that injected the memory timeline on every model call.
+// The current mapping routes PreInvocation to session-init.
+function hasStalePreInvocationHandlers(handlers: unknown): boolean {
+  return Array.isArray(handlers) &&
+    handlers.some((h: any) => typeof h?.command === 'string' && /\bcontext\s*$/.test(h.command));
+}
+
+// Stale entries an in-place plugin upgrade can leave on the named `claude-mem`
+// hook when install is not re-run: a PreToolUse entry (registered until
+// #5085) and a PreInvocation entry routing to `context` (until #4911).
+// Exported for tests (#5665).
+export function findStaleAntigravityHooks(
+  config: AntigravityHooksConfig,
+): { hasStalePreToolUse: boolean; hasStalePreInvocation: boolean } {
+  const namedHook = config[HOOK_NAME];
+  if (!namedHook || typeof namedHook !== 'object' || Array.isArray(namedHook)) {
+    return { hasStalePreToolUse: false, hasStalePreInvocation: false };
+  }
+  const loose = namedHook as Record<string, unknown>;
+  const preToolUse = loose['PreToolUse'];
+  return {
+    hasStalePreToolUse: Array.isArray(preToolUse) && preToolUse.length > 0,
+    hasStalePreInvocation: hasStalePreInvocationHandlers(loose['PreInvocation']),
+  };
+}
+
+// Migrate stale hooks.json entries in place when a hook or worker run finds
+// them (#5665). A leftover PreToolUse entry is fatal to the user's session:
+// agy fires it before every tool call, the current adapter answers `{}` (no
+// `decision` field, removed in #5085), and agy denies the call — 100% of tool
+// calls fail until the file is migrated, which previously only happened when
+// the user thought to re-run `install --ide antigravity`. The stale entries
+// point at this binary, so any of its hook invocations can heal the file on
+// the way in. Best-effort by contract: never throws, writes only when a stale
+// entry is actually present, and leaves a corrupt file exactly as found
+// (install refuses to overwrite those too). Returns true when it rewrote the
+// file.
+export function healStaleAntigravityHooksConfig(
+  hooksConfigPath: string = GEMINI_HOOKS_CONFIG_PATH,
+): boolean {
+  try {
+    if (!existsSync(hooksConfigPath)) return false;
+
+    let config: AntigravityHooksConfig;
+    try {
+      config = readAntigravityHooksConfig(hooksConfigPath);
+    } catch {
+      return false;
+    }
+
+    const stale = findStaleAntigravityHooks(config);
+    if (!stale.hasStalePreToolUse && !stale.hasStalePreInvocation) return false;
+
+    const workerServicePath = findWorkerServicePath();
+    let healed: AntigravityHooksConfig;
+    if (workerServicePath) {
+      healed = mergeHooksIntoConfig(
+        config,
+        buildAntigravityHooksConfig(findBunPath(), workerServicePath),
+      );
+    } else {
+      // The canonical commands can't be rebuilt without the worker path;
+      // still remove the entries that break tool calls and leave the rest of
+      // the named hook (and every other hook) exactly as found.
+      const namedHook: Record<string, unknown> = {
+        ...(config[HOOK_NAME] as Record<string, unknown>),
+      };
+      delete namedHook.PreToolUse;
+      if (stale.hasStalePreInvocation) delete namedHook.PreInvocation;
+      healed = { ...config, [HOOK_NAME]: namedHook as AntigravityNamedHook };
+    }
+
+    writeAntigravityHooksConfig(healed, hooksConfigPath);
+    logger.info('WORKER', 'Migrated stale Antigravity CLI hooks in hooks.json (stale PreToolUse / PreInvocation entries from an older install)', {
+      path: hooksConfigPath,
+      hasStalePreToolUse: stale.hasStalePreToolUse,
+      hasStalePreInvocation: stale.hasStalePreInvocation,
+    });
+    return true;
+  } catch (error) {
+    logger.warn('WORKER', 'Failed to migrate stale Antigravity CLI hooks', {
+      path: hooksConfigPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 function setupGeminiMdContextSection(): void {
   const contextTag = '<claude-mem-context>';
   const contextEndTag = '</claude-mem-context>';
@@ -388,7 +516,7 @@ ${contextEndTag}`;
   const newContent = content + separator + placeholder + '\n';
 
   mkdirSync(GEMINI_CONFIG_DIR, { recursive: true });
-  writeFileSync(GEMINI_MD_PATH, newContent);
+  writeTextFileAtomic(GEMINI_MD_PATH, newContent);
 }
 
 // B0 found `~/.gemini/config/mcp_config.json` existing but genuinely empty (0
@@ -400,7 +528,7 @@ ${contextEndTag}`;
 // the shared writer, so an empty placeholder doesn't get misread as corrupt.
 function seedEmptyMcpConfigFile(mcpConfigPath: string): void {
   if (existsSync(mcpConfigPath) && readFileSync(mcpConfigPath, 'utf-8').trim() === '') {
-    writeFileSync(mcpConfigPath, '{}\n');
+    writeTextFileAtomic(mcpConfigPath, '{}\n');
   }
 }
 
@@ -508,7 +636,7 @@ function removeClaudeMemFromMcpConfig(mcpConfigPath: string): boolean {
   }
 
   delete config.mcpServers['claude-mem'];
-  writeFileSync(mcpConfigPath, JSON.stringify(config, null, 2) + '\n');
+  writeJsonFileAtomic(mcpConfigPath, config);
   return true;
 }
 
@@ -521,7 +649,7 @@ export function removeContextTagBlock(filePath: string): boolean {
 
   const start = content[block.start - 1] === '\n' ? block.start - 1 : block.start;
   const end = content[block.end] === '\n' ? block.end + 1 : block.end;
-  writeFileSync(filePath, content.slice(0, start) + content.slice(end));
+  writeTextFileAtomic(filePath, content.slice(0, start) + content.slice(end));
   return true;
 }
 
@@ -679,10 +807,7 @@ export function describeAntigravityHooks(
     // pre-#4911 handler that routed it to `context` is stale, and that one is
     // not the mapped event, so it isn't listed as installed.
     const preInvocation = (namedHook as Record<string, unknown>)['PreInvocation'];
-    if (
-      Array.isArray(preInvocation) &&
-      preInvocation.some((h: any) => typeof h?.command === 'string' && /\bcontext\s*$/.test(h.command))
-    ) {
+    if (hasStalePreInvocationHandlers(preInvocation)) {
       hasStalePreInvocation = true;
     }
 

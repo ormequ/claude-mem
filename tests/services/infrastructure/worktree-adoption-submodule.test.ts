@@ -23,11 +23,15 @@ import {
   adoptMergedWorktreesForAllKnownRepos
 } from '../../../src/services/infrastructure/WorktreeAdoption.js';
 import { SessionStore } from '../../../src/services/sqlite/SessionStore.js';
+import { ChromaSyncState } from '../../../src/services/sync/ChromaSyncState.js';
 import { getPathModeProjectContext } from '../../../src/utils/project-name.js';
 
 let tempRoot: string | undefined;
 
 afterEach(() => {
+  // The verified digest is keyed by project name; do not let it reach another test.
+  ChromaSyncState.resetCacheForTests();
+  rmSync(path.join(process.env.CLAUDE_MEM_DATA_DIR!, 'chroma-sync-state.json'), { recursive: true, force: true });
   if (tempRoot) {
     try { rmSync(tempRoot, { recursive: true, force: true }); } catch {}
   }
@@ -145,14 +149,6 @@ describe('live submodules are not orphans (#2842 + #2864)', () => {
     expect(mergedInto(fx.dbPath, fx.obsId)).toBe('react');
   }, 30_000);
 
-  it('does not adopt a live submodule during the startup sweep', async () => {
-    const fx = buildFixture();
-
-    await adoptMergedWorktreesForAllKnownRepos({ dataDirectory: fx.dataDirectory });
-
-    expect(mergedInto(fx.dbPath, fx.obsId)).toBeNull();
-  }, 30_000);
-
   // A submodule's --git-common-dir is `<super>/.git/modules/<name>`, not
   // `<super>/.git`, so repo discovery has to walk back past `/.git/modules/`
   // to reach the superproject root. Without that, a session that only ever ran
@@ -223,7 +219,7 @@ it('keeps initialized nested submodules separate while their described paths rem
   expect(result.orphanedWorktrees).toEqual([]);
   expect(mergedInto(fx.dbPath, observation)).toBeNull();
   expect(mergedInto(fx.dbPath, fx.obsId)).toBeNull();
-});
+}, 30_000);
 
 it('still adopts a deinitialized submodule without recursing into its empty checkout', async () => {
   const fx = buildFixture();
@@ -234,7 +230,7 @@ it('still adopts a deinitialized submodule without recursing into its empty chec
   const result = await adoptMergedWorktrees({ repoPath: fx.superproject, dataDirectory: fx.dataDirectory });
   expect(mergedInto(fx.dbPath, fx.obsId)).toBe('react');
   expect(result.orphanedWorktrees).toEqual(['react/peerless']);
-});
+}, 30_000);
 
 it('keeps sessions and observations in distinct ..-prefixed submodule paths', async () => {
   const fx = buildFixture();

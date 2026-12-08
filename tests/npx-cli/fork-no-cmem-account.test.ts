@@ -21,8 +21,11 @@ describe('fork installer: no cmem.ai account', () => {
     expect(gate).toContain('} else if (!CMEM_ACCOUNT_LOGIN_ENABLED) {');
   });
 
-  it('never prints the deferred sign-in link', () => {
-    expect(source).toContain('if (CMEM_ACCOUNT_LOGIN_ENABLED) await offerDeferredLogin(options, version);');
+  it('starts no cmem.ai web setup, email opt-in or sign-in hint on its own', () => {
+    expect(source).toContain('const defaultDeferredSetup = CMEM_ACCOUNT_LOGIN_ENABLED && ');
+    expect(source).toContain("options.setup === 'browser' || CMEM_ACCOUNT_LOGIN_ENABLED && shouldUseBrowserSetup(");
+    expect(source).toContain('if (CMEM_ACCOUNT_LOGIN_ENABLED && !options.update && !deferSetup && !resumeSetup) await promptEmailOptIn(version);');
+    expect(source).toContain('CMEM_ACCOUNT_LOGIN_ENABLED && shouldPrintAgentBrowserSetupHint(');
   });
 
   it('pitches no trial and claims no cmem.ai contact on the last screen', () => {

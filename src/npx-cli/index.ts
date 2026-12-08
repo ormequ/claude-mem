@@ -1,7 +1,19 @@
+/**
+ * The `claude-mem` command.
+ *
+ * Install-side commands (install, repair, update, uninstall, prune) run here
+ * under Node and need no Bun. Runtime commands (start, stop, status, search,
+ * mcp…) are handed to the installed plugin, which runs under Bun. A bare
+ * `npx claude-mem`, or one that starts with a flag, means install.
+ */
 import { parseArgs, styleText } from 'node:util';
 import { readPluginVersion } from './utils/paths.js';
 import type { InstallOptions } from './commands/install.js';
 import { resolveInstallerProviderChoice } from './installer-provider-choice.js';
+import { parseWebRef } from './install/web-ref.js';
+import { SETUP_MODES, type SetupMode } from '../shared/setup-install.js';
+import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
+import { cliCommandFeature } from '../services/telemetry/usage.js';
 
 const args = process.argv.slice(2);
 const firstArg = args[0]?.toLowerCase() ?? '';
@@ -18,11 +30,12 @@ function printHelp(): void {
   const version = readPluginVersion();
 
   console.log(`
-${styleText('bold', 'claude-mem')} v${version} — persistent memory for AI coding assistants
+${styleText('bold', 'claude-mem')} v${version} — your coding agent remembers between sessions
 
 ${styleText('bold', 'Install Commands')} (no Bun required):
   ${styleText('cyan', 'npx claude-mem')}                     Interactive install
   ${styleText('cyan', 'npx claude-mem install')}              Interactive install (also puts the claude-mem hook launcher on PATH)
+  ${styleText('cyan', 'npx claude-mem install --setup browser|defer')}   Open web setup now, or save it for later (works from agent shells)
   ${styleText('cyan', 'npx claude-mem install --ide <id>')}   Install for specific IDE
   ${styleText('cyan', 'npx claude-mem install --ide dsh --dsh-profile <name>')}   Install DeepSeek Harness (default profile: web)
   ${styleText('cyan', 'npx claude-mem install --provider claude|codex|gemini|openrouter|host')}   Set LLM provider (optional non-interactively; a fresh install defaults to openai-compatible)
@@ -33,11 +46,13 @@ ${styleText('bold', 'Install Commands')} (no Bun required):
   ${styleText('cyan', 'npx claude-mem install --runtime server --server-url <url>')}   Point the server runtime at a specific base URL
   ${styleText('cyan', 'npx claude-mem repair')}                Repair runtime (re-runs Bun/uv setup and bun install in plugin cache)
   ${styleText('cyan', 'npx claude-mem prune [--dry-run] [--keep <n>]')}   Remove superseded plugin cache versions (keeps newest 2 + live worker + registered install)
-  ${styleText('cyan', 'npx claude-mem update')}               Update to latest version (refreshes the hook launcher)
+  ${styleText('cyan', 'npx claude-mem update')}               Update while keeping your setup; asks only for missing configuration
   ${styleText('cyan', 'npx claude-mem uninstall')}            Remove plugin, configs and the hook launcher
   ${styleText('cyan', 'npx claude-mem version')}              Print version
+  ${styleText('cyan', 'claude-mem messages acknowledge <message-id>')}   Record a local acknowledgment for a dispatched message
 
 ${styleText('bold', 'Runtime Commands')} (requires Bun, delegates to installed plugin):
+  ${styleText('cyan', 'npx claude-mem sync setup')}           Connect your existing Cloud Sync account and import this workspace's last 30 days of prompts
   ${styleText('cyan', 'npx claude-mem start')}                Start worker service
   ${styleText('cyan', 'npx claude-mem stop')}                 Stop worker service
   ${styleText('cyan', 'npx claude-mem restart')}              Restart worker service
@@ -58,12 +73,30 @@ ${styleText('bold', 'Runtime Commands')} (requires Bun, delegates to installed p
   ${styleText('cyan', 'npx claude-mem project merge <from> <into> [--dry-run]')}    Fold one project's memory into another (non-destructive, syncs)
   ${styleText('cyan', 'npx claude-mem backup run|status|list')}   Manage local DB snapshots
   ${styleText('cyan', 'npx claude-mem restore <file>')}       Restore the DB from a snapshot
+  ${styleText('cyan', 'npx claude-mem import chats --workspace | <file or folder> [--apply]')}    Preview or replay the last 30 days of chat history into dated observations
+  ${styleText('cyan', 'npx claude-mem import --from mem0 --source-account <label> --user <id> --project <name>')}   Import Mem0 memories (MEM0_API_KEY)
+  ${styleText('cyan', 'npx claude-mem import --from supermemory --source-account <label> --namespace <id> --project <name>')}   Import Supermemory memories (SUPERMEMORY_API_KEY); add --documents for source text, --platform <host> for a host other than Claude Code, or --dry-run to preview
   ${styleText('cyan', 'npx claude-mem transcript watch')}     Start transcript watcher
+  ${styleText('cyan', 'npx claude-mem memory ingest [--source <dir> | --all] [--dry-run] [--require-cwd]')}   Import Claude Code auto-memory notes as observations
   ${styleText('cyan', 'npx claude-mem antigravity-cli install|status|uninstall')}   Manage Antigravity CLI hooks + MCP config
   ${styleText('cyan', 'npx claude-mem kimi install|status|uninstall')}   Manage Kimi Code CLI hooks + MCP config
+  ${styleText('cyan', 'npx claude-mem hermes install --mcp-only --project-cwd <absolute-directory>')}   Connect Hermes MCP without selecting a memory provider
+  ${styleText('cyan', 'npx claude-mem hermes uninstall')}   Remove the owned Hermes integration; keep other settings and memories
+  ${styleText('cyan', 'npx claude-mem imessage setup')}       Connect a Photon iMessage line for the group chat observer
+  ${styleText('cyan', 'npx claude-mem imessage observe')}     Turn every group chat the line is in into Claude-Mem observations (one project per chat)
+  ${styleText('cyan', 'npx claude-mem imessage mac chats')}   List the chats on this Mac; the Claude-Mem Messages app picks which ones to observe
+  ${styleText('cyan', 'npx claude-mem aider install|status|uninstall|sync')}   Manage Aider file-based context
+  ${styleText('cyan', 'npx claude-mem gemini install|status|uninstall')}   Manage Gemini CLI capture hooks
+  ${styleText('cyan', 'npx claude-mem devin connect')}      Connect a Devin cloud organization and its Bots
   ${styleText('cyan', 'npx claude-mem devin install|status|uninstall')}   Manage Devin CLI / Devin Desktop hooks + MCP
+  ${styleText('cyan', 'npx claude-mem zcode install|status|uninstall')}   Manage ZCode hooks + MCP
+  ${styleText('cyan', 'npx claude-mem kiro install|status|uninstall')}   Manage Kiro IDE hooks + MCP
+  ${styleText('cyan', 'npx claude-mem mcode install|status|uninstall')}   Manage MiniMax Code hooks + MCP
+  ${styleText('cyan', 'npx claude-mem muse-code install|status|uninstall')}   Manage Muse Code hooks + MCP
+  ${styleText('cyan', 'npx claude-mem atomcode install|status|uninstall')}   Manage AtomCode hooks + MCP
   ${styleText('cyan', 'npx claude-mem t3code status|uninstall [--settings <path>]')}   Inspect or disable T3 Code provider plugins
   ${styleText('cyan', 'npx claude-mem pi install|status|uninstall')}   Manage the native Pi extension
+  ${styleText('cyan', 'npx claude-mem grok install|status|uninstall')}   Load recalled memory into Grok Build sessions (current folder)
 
 ${styleText('bold', 'TeamBrain')} (one shared brain for your team; your own memory stays private):
   ${styleText('cyan', 'npx claude-mem teambrain start')}                Create a team on cmem.ai
@@ -77,10 +110,10 @@ ${styleText('bold', 'Claude Code Hooks')}:
   Hook error 'Executable not found in $PATH: "claude-mem"'? Run ${styleText('cyan', 'npx claude-mem install')},
   restart your terminal or IDE, then check ${styleText('cyan', 'npx claude-mem doctor')}.
 
-${styleText('bold', 'IDE Identifiers')}:
+${styleText('bold', 'Agent IDs')} (for --ide):
   claude-code, cursor, grok-bot, opencode, openclaw, omp, hermes, pi, dsh,
-  windsurf, codex-cli, t3code (aliases: t3, t3-code), kimi, devin, copilot-cli, antigravity, goose,
-  roo-code, warp
+  windsurf, codex-cli, t3code (aliases: t3, t3-code), kimi, devin, copilot-cli, copilot-vscode, antigravity, goose,
+  roo-code, warp, zed, zcode, kiro, mcode, muse-code, atomcode
 `);
 }
 
@@ -92,8 +125,10 @@ function parseInstallOptions(argv: string[]): InstallOptions {
       provider: { type: 'string' },
       model: { type: 'string' },
       runtime: { type: 'string' },
+      setup: { type: 'string' },
       'server-url': { type: 'string' },
       'dsh-profile': { type: 'string' },
+      ref: { type: 'string' },
       'no-auto-start': { type: 'boolean' },
       'disable-auto-memory': { type: 'boolean' },
     },
@@ -112,13 +147,22 @@ function parseInstallOptions(argv: string[]): InstallOptions {
     console.error(`Unknown --runtime: ${runtime}. Allowed: worker, server`);
     process.exit(1);
   }
+  const setup = flag('setup');
+  if (setup !== undefined && !SETUP_MODES.includes(setup as SetupMode)) {
+    console.error(`Unknown --setup: ${setup}. Allowed: browser, defer`);
+    process.exit(1);
+  }
+  if (setup && (provider || (runtime && runtime !== 'worker') || values['no-auto-start'] === true && setup === 'browser')) {
+    console.error('--setup requires the worker runtime without --provider; --setup browser also requires auto-start.');
+    process.exit(1);
+  }
   const ide = flag('ide');
   let resolvedProvider = provider as InstallOptions['provider'];
   // Non-TTY grok-bot: CMEM Pro is the user default. The 'cmem' sentinel is
   // prompt-only (install.ts maps it to openrouter + cmem-observer + OAuth).
   // Interactive installs still get the CMEM/Claude prompt. `--provider host`
   // stays an explicit loopback-shim opt-in.
-  if (!resolvedProvider && process.stdin.isTTY !== true) {
+  if (!setup && !resolvedProvider && process.stdin.isTTY !== true) {
     const implicit = resolveInstallerProviderChoice({ ide });
     if (implicit) {
       resolvedProvider = implicit as InstallOptions['provider'];
@@ -134,25 +178,75 @@ function parseInstallOptions(argv: string[]): InstallOptions {
     noAutoStart: values['no-auto-start'] === true,
     disableAutoMemory: values['disable-auto-memory'] === true,
     runtime: runtime as InstallOptions['runtime'],
+    setup: setup as InstallOptions['setup'],
     serverUrl: flag('server-url'),
     dshProfile: flag('dsh-profile'),
+    webRef: parseWebRef(flag('ref')),
   };
 }
 
-// Commands that change the install, the worker or stored memory and would otherwise ignore -h/--help
+// Handle help before running commands that would otherwise ignore or reject it,
+// including after a verb (`kimi uninstall --help`). TeamBrain prints its own
+// help, and search accepts a free-form query that can contain either help flag.
 const HELP_AWARE_COMMANDS = new Set([
-  '', 'install', 'update', 'upgrade', 'uninstall', 'remove', 'repair', 'prune', 'start', 'stop', 'restart',
+  '', 'install', 'update', 'upgrade', 'uninstall', 'remove', 'repair', 'prune',
+  'start', 'stop', 'restart', 'status', 'doctor', 'mcp', 'hook',
   'adopt', 'cleanup',
+  'memory', 'import', 'telemetry', 'project', 'backup', 'restore', 'server', 'worker', 'transcript',
+  'gemini', 'kimi', 'hermes', 'imessage', 'aider', 'devin', 'zcode', 'kiro', 'mcode', 'muse-code', 'atomcode', 'antigravity-cli', 'pi', 't3code', 't3-code', 't3', 'grok',
 ]);
 
 async function main(): Promise<void> {
+  // Sent alongside the command, not before it, so a slow network never delays
+  // the command; awaited after it, and captureCliEvent bounds itself to one
+  // 2s timeout. A command that calls process.exit before the post finishes
+  // loses this event, which is accepted. Opt-out returns before any network
+  // call. Install, update, uninstall, hook and start already have their own
+  // events and are not counted here.
+  const feature = cliCommandFeature(command);
+  const cliCommandCapture = feature && !(HELP_AWARE_COMMANDS.has(command) && args.slice(1).some((arg) => arg === '--help' || arg === '-h'))
+    ? captureCliEvent('cli_command', { feature })
+    : undefined;
+  try {
+    await runCommand();
+  } finally {
+    await cliCommandCapture;
+  }
+}
+
+async function runCommand(): Promise<void> {
   // `uninstall --help` must show help, not run the uninstall.
   if (HELP_AWARE_COMMANDS.has(command) && args.slice(1).some((arg) => arg === '--help' || arg === '-h')) {
+    if (command === 'devin' && args[1]?.toLowerCase() === 'connect') {
+      const { DEVIN_CONNECT_HELP } = await import('./commands/devin-connect.js');
+      console.log(DEVIN_CONNECT_HELP);
+      return;
+    }
     printHelp();
     return;
   }
 
   switch (command) {
+    case 'messages': {
+      const { runMessagesCommand } = await import('../cli/messages-command.js');
+      process.exitCode = runMessagesCommand(args.slice(1));
+      break;
+    }
+    case 'sync': {
+      const { runSyncCommand } = await import('./commands/sync-setup.js');
+      process.exitCode = await runSyncCommand(args.slice(1));
+      break;
+    }
+    case 'import': {
+      if (args[1] === 'chats') {
+        const { runHistoricalChatImportCommand } = await import('./commands/runtime.js');
+        runHistoricalChatImportCommand(args.slice(2));
+        break;
+      }
+      const { runImportCommand } = await import('./commands/import-memory.js');
+      await runImportCommand(args.slice(1));
+      break;
+    }
     case '':
     case 'install': {
       const { runInstallCommand } = await import('./commands/install.js');
@@ -169,7 +263,7 @@ async function main(): Promise<void> {
     case 'update':
     case 'upgrade': {
       const { runInstallCommand } = await import('./commands/install.js');
-      await runInstallCommand();
+      await runInstallCommand({ update: true });
       break;
     }
 
@@ -278,6 +372,10 @@ async function main(): Promise<void> {
       process.exitCode = code;
       break;
     }
+    case 'gemini': {
+      const { handleGeminiCommand } = await import('../services/integrations/GeminiHooksInstaller.js');
+      process.exit(await handleGeminiCommand(args[1]?.toLowerCase()));
+    }
     case 'kimi': {
       const { handleKimiCommand } = await import('../services/integrations/KimiHooksInstaller.js');
       const exitCode = await handleKimiCommand(args[1]?.toLowerCase(), args.slice(2));
@@ -286,9 +384,57 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case 'hermes': {
+      const { runHermesCommand } = await import('./commands/hermes.js');
+      process.exitCode = await runHermesCommand(args[1]?.toLowerCase(), args.slice(2));
+      break;
+    }
+    case 'imessage': {
+      const { runImessageCommand } = await import('./commands/imessage.js');
+      process.exitCode = await runImessageCommand(args[1]?.toLowerCase(), args.slice(2));
+      break;
+    }
+    case 'aider': {
+      const { handleAiderCommand } = await import('../services/integrations/AiderInstaller.js');
+      const exitCode = await handleAiderCommand(args[1]?.toLowerCase(), args.slice(2));
+      if (typeof exitCode === 'number') {
+        process.exit(exitCode);
+      }
+      break;
+    }
     case 'devin': {
+      if (args[1]?.toLowerCase() === 'connect') {
+        const { runDevinConnect } = await import('./commands/devin-connect.js');
+        process.exitCode = await runDevinConnect(args.slice(2));
+        break;
+      }
       const { handleDevinCommand } = await import('../services/integrations/DevinHooksInstaller.js');
       process.exit(await handleDevinCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'zcode': {
+      const { handleZCodeCommand } = await import('../services/integrations/ZCodeHooksInstaller.js');
+      process.exit(await handleZCodeCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'kiro': {
+      const { handleKiroCommand } = await import('../services/integrations/KiroHooksInstaller.js');
+      process.exit(await handleKiroCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'mcode': {
+      const { handleMCodeCommand } = await import('../services/integrations/MCodeHooksInstaller.js');
+      process.exit(await handleMCodeCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'muse-code': {
+      const { handleMuseCodeCommand } = await import('../services/integrations/MuseCodeHooksInstaller.js');
+      process.exit(await handleMuseCodeCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'atomcode': {
+      const { handleAtomCodeCommand } = await import('../services/integrations/AtomCodeHooksInstaller.js');
+      process.exit(await handleAtomCodeCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+
+    case 'grok': {
+      const { handleGrokCommand } = await import('../services/integrations/GrokBuildInstaller.js');
+      process.exit(await handleGrokCommand(args[1]?.toLowerCase(), args.slice(2)));
     }
 
     case 'worker': {
@@ -366,6 +512,19 @@ async function main(): Promise<void> {
       } else {
         console.error(styleText('red', `Unknown memory subcommand: ${subCommand ?? '(none)'}`));
         console.error(`Usage: npx claude-mem memory ingest [--source <dir> | --all] [--dry-run] [--require-cwd]`);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'observer': {
+      const subCommand = args[1]?.toLowerCase();
+      if (subCommand === 'gaps') {
+        const { runObserverGapsCommand } = await import('./commands/runtime.js');
+        runObserverGapsCommand(args.slice(2));
+      } else {
+        console.error(styleText('red', `Unknown observer subcommand: ${subCommand ?? '(none)'}`));
+        console.error(`Usage: npx claude-mem observer gaps [--json] [--source <platform>] [--project <name>] [--session <id>] [--since-ms <epochMs>] [--limit <n>]`);
         process.exit(1);
       }
       break;

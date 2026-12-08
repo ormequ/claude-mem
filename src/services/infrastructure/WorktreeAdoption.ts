@@ -675,10 +675,10 @@ export async function adoptMergedWorktrees(opts: {
     // Used only on the sync-lane path below, where the remap is emitted through
     // the outbox instead of these UPDATEs.
     const clearObsChromaFlag = obsHasFlag
-      ? db.prepare('UPDATE observations SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project = ?')
+      ? db.prepare('UPDATE observations SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL')
       : null;
     const clearSumChromaFlag = sumHasFlag
-      ? db.prepare('UPDATE session_summaries SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project = ?')
+      ? db.prepare('UPDATE session_summaries SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL')
       : null;
 
     // Two-lane sync (plan Phase 3 task 2): this function runs on its OWN DB
@@ -694,6 +694,16 @@ export async function adoptMergedWorktrees(opts: {
       let sumChanges: number;
       result.adoptedSessions += updateSess?.run(parentProject, worktreeProject).changes ?? 0;
       if (syncLane) {
+        // FORK: emitRemapProject sets merged_into_project through the sync
+        // outbox, which knows nothing about chroma_merge_synced_at — so the
+        // rows it remaps would never enter the worker's ChromaMergeDrain
+        // queue. Null the flag first, on the same predicate the remap uses, so
+        // exactly the rows this run adopts are queued. Clearing after the remap
+        // by the parent pointer would re-queue every earlier-adopted row on
+        // every pass (upstream #6466 fixed the same re-read for its inline
+        // patch); an unmerged row with a NULL flag is not drained.
+        clearObsChromaFlag?.run(worktreeProject);
+        clearSumChromaFlag?.run(worktreeProject);
         const remap = emitRemapProject(
           db!,
           { project: worktreeProject, merged_into_project_is_null: true },
@@ -701,13 +711,6 @@ export async function adoptMergedWorktrees(opts: {
         );
         obsChanges = remap.observations;
         sumChanges = remap.summaries;
-        // FORK: emitRemapProject sets merged_into_project through the sync
-        // outbox, which knows nothing about chroma_merge_synced_at — so the
-        // rows it remapped would never enter the worker's ChromaMergeDrain
-        // queue. Re-null the flag on exactly those rows (they now carry the
-        // parent pointer, so the plain-UPDATE predicate no longer matches).
-        clearObsChromaFlag?.run(worktreeProject, parentProject);
-        clearSumChromaFlag?.run(worktreeProject, parentProject);
       } else {
         obsChanges = updateObs.run(parentProject, worktreeProject).changes;
         sumChanges = updateSum.run(parentProject, worktreeProject).changes;
@@ -743,8 +746,8 @@ export async function adoptMergedWorktrees(opts: {
           ]),
           ...submoduleCheckouts.flatMap(checkout => getPathModeProjectContext(checkout).allProjects),
         ]);
-        orphanProjects = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, true, writerEvidence);
-        result.orphanedWorktrees = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, false, writerEvidence);
+        orphanProjects = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, false, writerEvidence);
+        result.orphanedWorktrees = orphanProjects;
       }
     }
 

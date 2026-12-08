@@ -12,7 +12,8 @@ dist/
 .install-version
 .claude/settings.local.json
 .claude/agents/
-.claude/skills/
+.claude/skills/*
+!.claude/skills/community-sweep/
 .claude/plans/
 .claude/worktrees/
 plugin/data/
@@ -25,12 +26,15 @@ bun.lock
 !services/sync-hub/bun.lock
 !services/sync-api/bun.lock
 !src/ui/my-work/package-lock.json
+!integrations/imessage-mac/observer/package-lock.json
 private/
 Auto Run Docs/
 
 src/ui/viewer.html
 
 .mcp.json
+# the cmem-pro plugin ships its connector reference (a URL, no credentials)
+!cowork/.mcp.json
 .cursor/
 
 .idea/
@@ -82,3 +86,6 @@ __pycache__/
 
 # Fixture homes written by tests (tests/services/prompt-import/token-usage.test.ts)
 tests/**/.generated/
+
+# bun test --coverage output
+coverage/

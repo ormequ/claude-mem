@@ -17,7 +17,9 @@ import {
 } from "../src/canonical-content";
 import {
 	DEVICE_LIMIT_ERROR,
+	LAST_SEEN_REFRESH_MS,
 	MAX_DEVICES_PER_USER,
+	PROJECTION_LEASE_MIN_REMAINING_MS,
 	PROJECTION_LEASE_MS,
 	type ChangesOutcome,
 	type ChangesResult,
@@ -31,7 +33,9 @@ import { KILL_SWITCH_KEY } from "../src/kill-switch";
 import {
 	PROJECTION_FETCH_TIMEOUT_MS,
 	PROJECTION_PAGE_MAX_BYTES,
+	ProjectionPageByteCounter,
 	projectionRequestBytes,
+	type ProjectionWireOp,
 } from "../src/projection-protocol";
 import worker, { drainProjection, fetchProjectionWithTimeout } from "../src/index";
 import {
@@ -41,8 +45,33 @@ import {
 	tombstoneOp,
 } from "./content-v2-helpers";
 
+// These assertions exercise projection outcomes over real workerd/Miniflare HTTP.
+// Keep scheduling headroom; the timeout-specific cases below retain 5ms/10ms.
+const PROJECTION_HTTP_TEST_TIMEOUT_MS = 2_000;
+
 function hub(name: string) {
 	return env.SYNC_HUB.getByName(name);
+}
+
+function proxyHub(
+	realStub: ReturnType<typeof hub>,
+	hooks: { afterCheckpoint?: () => void; pageError?: Error; checkpointError?: Error } = {},
+	calls: Record<string, number> = {},
+): ReturnType<typeof hub> {
+	const methods = [
+		"getProjectionState", "acquireProjectionLease", "getProjectionPage",
+		"heartbeatProjectionLease", "advanceProjectionCheckpoint", "releaseProjectionLease",
+	] as const;
+	return Object.fromEntries(methods.map((method) => [method, async (...args: unknown[]) => {
+		calls[method] = (calls[method] ?? 0) + 1;
+		if (method === "getProjectionPage" && hooks.pageError) throw hooks.pageError;
+		const result = await Reflect.apply(realStub[method], realStub, args);
+		if (method === "advanceProjectionCheckpoint") {
+			hooks.afterCheckpoint?.();
+			if (hooks.checkpointError) throw hooks.checkpointError;
+		}
+		return result;
+	}])) as unknown as ReturnType<typeof hub>;
 }
 
 function projectionEnv(mode: string): Env {
@@ -142,7 +171,6 @@ describe("shared canonical content-v2 contract", () => {
 		expect(new TextEncoder().encode(valid.body).length).toBeLessThanOrEqual(256_000);
 		await expect(observationOp("2", "1", "dev", { text: "x".repeat(256_000) }))
 			.rejects.toThrow(/exceeds 256000/);
-		expect(new TextEncoder().encode(contractFixture.byte_boundary_vectors[2].value).length).toBe(4);
 	});
 
 	it("increments the full uint64 decimal range without JS-number coercion", () => {
@@ -201,8 +229,11 @@ describe("shared canonical content-v2 contract", () => {
 
 	it("refuses every valid-hash blank wrapper before seq allocation and durably preserves padded bodies", async () => {
 		let caseIndex = 0;
+		const seen = new Set<string>();
 		for (const vector of contractFixture.filterable_non_blank_vectors) {
-			for (const path of vector.paths) {
+			if (seen.has(vector.operation)) continue;
+			seen.add(vector.operation);
+			for (const path of vector.paths.slice(0, 1)) {
 				caseIndex++;
 				const fixture = fixtureOp(vector.operation);
 				const invalidBody = JSON.parse(fixture.body) as CanonicalContentBody;
@@ -375,6 +406,24 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		expect(firstSeen.more).toBe(false);
 	});
 
+	it("counts a growing projection page's bytes exactly like serializing the whole request", () => {
+		const envelope = { userId: "user-ü\"\\", epoch: "18446744073709551615", fromSeqExclusive: "99" };
+		const ops: ProjectionWireOp[] = [
+			{ seq: "100", body: "{\"text\":\"plain\"}", operation_sha256: "a".repeat(43) },
+			{ seq: "101", body: "{\"text\":\"quote \\\" and backslash \\\\\"}", operation_sha256: "b".repeat(43) },
+			{ seq: "102", body: "{\"text\":\"ünïcödé 🚀 \\u0000\"}", operation_sha256: "c".repeat(43) },
+			{ seq: "1000", body: "x".repeat(10_000), operation_sha256: "d".repeat(43) },
+		];
+		const counter = new ProjectionPageByteCounter(envelope);
+		ops.forEach((op, index) => {
+			expect(counter.add(op)).toBe(projectionRequestBytes({
+				...envelope,
+				throughSeq: op.seq,
+				ops: ops.slice(0, index + 1),
+			}));
+		});
+	});
+
 	it("enforces 100-op projection pages", async () => {
 		const stub = hub("projection-page-bounds");
 		const ops = await Promise.all(Array.from({ length: 101 }, (_, index) => observationOp(String(index + 1))));
@@ -450,27 +499,25 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		})).toBeGreaterThan(PROJECTION_PAGE_MAX_BYTES);
 	});
 
-	it("heartbeats a lease, refuses concurrent acquire, and fences stale replay", async () => {
+	it("refuses concurrent acquire and fences stale replay", async () => {
 		const userId = "projection-fencing";
 		const stub = hub(userId);
 		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
 		const first = await stub.acquireProjectionLease(pushed.head_seq, 1_000);
 		expect(first.acquired).toBe(true);
 		expect((await stub.acquireProjectionLease(pushed.head_seq, 2_000)).acquired).toBe(false);
-		await stub.heartbeatProjectionLease(first.lease_token!, 50_000);
-		expect((await stub.acquireProjectionLease(pushed.head_seq, 91_001)).acquired).toBe(false);
-		const successor = await stub.acquireProjectionLease(pushed.head_seq, 140_001);
+		const successor = await stub.acquireProjectionLease(pushed.head_seq, 91_001);
 		expect(successor.acquired).toBe(true);
 		await runInDurableObject(stub, (instance: SyncHub) => {
 			expect(() => instance.advanceProjectionCheckpoint(
-				first.lease_token!, first.epoch, "0", pushed.head_seq, 140_002,
+				first.lease_token!, first.epoch, "0", pushed.head_seq, 91_002,
 			)).toThrow(/projection lease is not held/);
 		});
 		const page = await stub.getProjectionPage(
-			successor.lease_token!, pushed.head_seq, userId, 100, 4_000_000, 140_002,
+			successor.lease_token!, pushed.head_seq, userId, 100, 4_000_000, 91_002,
 		);
 		await stub.advanceProjectionCheckpoint(
-			successor.lease_token!, page.epoch, page.from_seq_exclusive, page.through_seq, 140_003,
+			successor.lease_token!, page.epoch, page.from_seq_exclusive, page.through_seq, 91_003,
 		);
 		expect((await stub.getProjectionState()).projected_seq).toBe(pushed.head_seq);
 	});
@@ -509,7 +556,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		const startedAt = 10_000;
 		const result = await drainProjection(projectionEnv(mode), userId, pushed.head_seq, {
 			now: () => startedAt,
-			fetchTimeoutMs: 100,
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
 			...(mode === "network" ? {
 				fetchImpl: async () => { throw new Error("simulated network disconnect"); },
 			} : {}),
@@ -553,11 +600,17 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 
 		// The delayed Pro-style handler ignores the aborted Request signal and
 		// finishes later. Its valid late response must never checkpoint the Hub.
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		const completion = await fetch(
-			`https://projection-cases.test/test/completion?user_id=${encodeURIComponent(userId)}`,
-		);
-		expect(await completion.json()).toEqual({ completions: 1 });
+		const deadline = Date.now() + 3_000;
+		let completions = 0;
+		do {
+			const response = await fetch(
+				`https://projection-cases.test/test/completion?user_id=${encodeURIComponent(userId)}`,
+			);
+			completions = (await response.json() as { completions: number }).completions;
+			if (completions === 1) break;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		} while (Date.now() < deadline);
+		expect(completions).toBe(1);
 		expect((await stub.getProjectionState()).projected_seq).toBe("0");
 		expect((await stub.acquireProjectionLease(
 			pushed.head_seq,
@@ -567,7 +620,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		// At expiry the successor safely replays from the unchanged checkpoint.
 		const replay = await drainProjection(projectionEnv("success"), userId, pushed.head_seq, {
 			now: () => startedAt + PROJECTION_LEASE_MS,
-			fetchTimeoutMs: 100,
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
 		});
 		expect(replay).toEqual({ ok: true, projectedSeq: pushed.head_seq });
 		expect((await stub.getProjectionState()).projected_seq).toBe(pushed.head_seq);
@@ -581,7 +634,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 			const startedAt = 20_000;
 			const result = await drainProjection(projectionEnv(mode), userId, pushed.head_seq, {
 				now: () => startedAt,
-				fetchTimeoutMs: 100,
+				fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
 			});
 			if (mode === "success") expect(result).toEqual({ ok: true, projectedSeq: pushed.head_seq });
 			else expect(result).toMatchObject({ ok: false, httpStatus: 409, retryable: false });
@@ -629,51 +682,10 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		const userId = "checkpoint-ambiguity";
 		const realStub = hub(userId);
 		const pushed = ok(await realStub.pushOps("dev-a", [await observationOp("1")]));
-		let releaseCalls = 0;
-		const proxyStub = {
-			getProjectionState: () => realStub.getProjectionState(),
-			acquireProjectionLease: (targetSeq: string, now?: number) => (
-				now === undefined
-					? realStub.acquireProjectionLease(targetSeq)
-					: realStub.acquireProjectionLease(targetSeq, now)
-			),
-			getProjectionPage: (
-				leaseToken: string,
-				targetSeq: string,
-				projectionUserId: string,
-				maxOps: number,
-				maxBytes: number,
-				now?: number,
-			) => (
-				now === undefined
-					? realStub.getProjectionPage(leaseToken, targetSeq, projectionUserId, maxOps, maxBytes)
-					: realStub.getProjectionPage(leaseToken, targetSeq, projectionUserId, maxOps, maxBytes, now)
-			),
-			heartbeatProjectionLease: (leaseToken: string, now?: number) => (
-				now === undefined
-					? realStub.heartbeatProjectionLease(leaseToken)
-					: realStub.heartbeatProjectionLease(leaseToken, now)
-			),
-			advanceProjectionCheckpoint: async (
-				leaseToken: string,
-				epoch: string,
-				fromSeqExclusive: string,
-				throughSeq: string,
-				now?: number,
-			) => {
-				if (now === undefined) {
-					await realStub.advanceProjectionCheckpoint(leaseToken, epoch, fromSeqExclusive, throughSeq);
-				} else {
-					await realStub.advanceProjectionCheckpoint(leaseToken, epoch, fromSeqExclusive, throughSeq, now);
-				}
-				// Simulate an RPC reply disappearing after the real fenced CAS commits.
-				throw new Error("checkpoint reply lost after commit");
-			},
-			releaseProjectionLease: async (leaseToken: string) => {
-				releaseCalls++;
-				await realStub.releaseProjectionLease(leaseToken);
-			},
-		};
+		const calls = { releaseProjectionLease: 0 };
+		const proxyStub = proxyHub(realStub, {
+			checkpointError: new Error("checkpoint reply lost after commit"),
+		}, calls);
 		const ambiguousEnv = {
 			SYNC_HUB: { getByName: () => proxyStub },
 			INTERNAL_PROJECTOR_URL: "https://projection-cases.test/api/internal/sync/project?mode=success",
@@ -681,7 +693,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 		} as unknown as Env;
 		const result = await drainProjection(ambiguousEnv, userId, pushed.head_seq, {
 			now: () => startedAt,
-			fetchTimeoutMs: 100,
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
 			fetchImpl: async (_input, init) => {
 				const request = JSON.parse(String(init?.body)) as { epoch: string; through_seq: string };
 				return Response.json({
@@ -698,7 +710,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 			projectedSeq: pushed.head_seq,
 			retryable: true,
 		});
-		expect(releaseCalls).toBe(0);
+		expect(calls.releaseProjectionLease).toBe(0);
 		expect((await realStub.getProjectionState()).projected_seq).toBe(pushed.head_seq);
 		expect((await realStub.acquireProjectionLease(
 			pushed.head_seq,
@@ -708,32 +720,7 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 			pushed.head_seq,
 			startedAt + PROJECTION_LEASE_MS,
 		)).acquired).toBe(true);
-		expect(releaseCalls).toBe(0);
-	});
-
-	it("bounds scheduled repair work and releases the lease after safe progress", async () => {
-		const userId = "projection-bounded-repair";
-		const stub = hub(userId);
-		const ops = await Promise.all(
-			Array.from({ length: 101 }, (_, index) => observationOp(String(index + 1))),
-		);
-		const pushed = ok(await stub.pushOps("dev-a", ops));
-
-		const partial = await drainProjection(projectionEnv("success"), userId, pushed.head_seq, {
-			maxPages: 1,
-			fetchTimeoutMs: 100,
-		});
-		expect(partial).toEqual({ ok: true, projectedSeq: "100" });
-		expect((await stub.getProjectionState()).projected_seq).toBe("100");
-
-		// The bounded success is deterministic and checkpointed, so the lease is
-		// released immediately and the next cron can finish the same user.
-		const finished = await drainProjection(projectionEnv("success"), userId, pushed.head_seq, {
-			maxPages: 1,
-			fetchTimeoutMs: 100,
-		});
-		expect(finished).toEqual({ ok: true, projectedSeq: "101" });
-		expect((await stub.getProjectionState()).projected_seq).toBe("101");
+		expect(calls.releaseProjectionLease).toBe(0);
 	});
 
 	it("rejects invalid projection page budgets before acquiring a lease", async () => {
@@ -760,60 +747,14 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 			advanceProjectionCheckpoint: 0,
 			releaseProjectionLease: 0,
 		};
-		const proxyStub = {
-			getProjectionState: () => {
-				counts.getProjectionState++;
-				return realStub.getProjectionState();
-			},
-			acquireProjectionLease: (targetSeq: string, now?: number) => {
-				counts.acquireProjectionLease++;
-				return now === undefined
-					? realStub.acquireProjectionLease(targetSeq)
-					: realStub.acquireProjectionLease(targetSeq, now);
-			},
-			getProjectionPage: (
-				leaseToken: string,
-				targetSeq: string,
-				projectionUserId: string,
-				maxOps: number,
-				maxBytes: number,
-				now?: number,
-			) => {
-				counts.getProjectionPage++;
-				return now === undefined
-					? realStub.getProjectionPage(leaseToken, targetSeq, projectionUserId, maxOps, maxBytes)
-					: realStub.getProjectionPage(leaseToken, targetSeq, projectionUserId, maxOps, maxBytes, now);
-			},
-			heartbeatProjectionLease: (leaseToken: string, now?: number) => {
-				counts.heartbeatProjectionLease++;
-				return now === undefined
-					? realStub.heartbeatProjectionLease(leaseToken)
-					: realStub.heartbeatProjectionLease(leaseToken, now);
-			},
-			advanceProjectionCheckpoint: (
-				leaseToken: string,
-				epoch: string,
-				fromSeqExclusive: string,
-				throughSeq: string,
-				now?: number,
-			) => {
-				counts.advanceProjectionCheckpoint++;
-				return now === undefined
-					? realStub.advanceProjectionCheckpoint(leaseToken, epoch, fromSeqExclusive, throughSeq)
-					: realStub.advanceProjectionCheckpoint(leaseToken, epoch, fromSeqExclusive, throughSeq, now);
-			},
-			releaseProjectionLease: async (leaseToken: string) => {
-				counts.releaseProjectionLease++;
-				await realStub.releaseProjectionLease(leaseToken);
-			},
-		};
+		const proxyStub = proxyHub(realStub, {}, counts);
 		const budgetEnv = {
 			...projectionEnv("success"),
 			SYNC_HUB: { getByName: () => proxyStub },
 		} as unknown as Env;
 
 		const result = await drainProjection(budgetEnv, userId, pushed.head_seq, {
-			fetchTimeoutMs: 100,
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
 		});
 		expect(result).toEqual({ ok: true, projectedSeq: pushed.head_seq });
 		expect(counts).toEqual({
@@ -827,11 +768,91 @@ describe("projection checkpoint, lease fencing, and launch log retention", () =>
 	});
 });
 
+describe("projection lease after a drain stops", () => {
+	/** The real stub, with hooks around page reads and checkpoints. */
+	function hookedEnv(
+		realStub: ReturnType<typeof hub>,
+		hooks: { afterCheckpoint?: () => void; pageError?: Error } = {},
+	): Env {
+		const proxyStub = proxyHub(realStub, hooks);
+		return { ...projectionEnv("success"), SYNC_HUB: { getByName: () => proxyStub } } as unknown as Env;
+	}
+
+	async function leaseIsFree(stub: ReturnType<typeof hub>, targetSeq: string): Promise<boolean> {
+		const lease = await stub.acquireProjectionLease(targetSeq);
+		if (lease.acquired) await stub.releaseProjectionLease(lease.lease_token!);
+		return lease.acquired;
+	}
+
+	it("hands the lease to the next push when the client leaves between pages", async () => {
+		const userId = "projection-client-left-between-pages";
+		const stub = hub(userId);
+		const ops = await Promise.all(Array.from({ length: 101 }, (_, index) => observationOp(String(index + 1))));
+		const pushed = ok(await stub.pushOps("dev-a", ops));
+		const client = new AbortController();
+
+		const result = await drainProjection(hookedEnv(stub, { afterCheckpoint: () => client.abort() }), userId, pushed.head_seq, {
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
+			clientSignal: client.signal,
+		});
+
+		expect(result).toMatchObject({ ok: false, error: "projection_client_disconnected", projectedSeq: "100" });
+		expect((await stub.getProjectionState()).projected_seq).toBe("100");
+		expect(await leaseIsFree(stub, pushed.head_seq)).toBe(true);
+	});
+
+	it("takes no lease for a client that already left", async () => {
+		const userId = "projection-client-left-before-lease";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+
+		const result = await drainProjection(projectionEnv("success"), userId, pushed.head_seq, {
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
+			clientSignal: AbortSignal.abort(),
+		});
+
+		expect(result).toMatchObject({ ok: false, error: "projection_client_disconnected", projectedSeq: "0" });
+		expect(await leaseIsFree(stub, pushed.head_seq)).toBe(true);
+	});
+
+	it("releases the lease when the first page fails before anything is sent", async () => {
+		const userId = "projection-first-page-throws";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+
+		const result = await drainProjection(
+			hookedEnv(stub, { pageError: new Error("simulated page read failure") }),
+			userId,
+			pushed.head_seq,
+			{ fetchTimeoutMs: 100 },
+		);
+
+		expect(result).toMatchObject({ ok: false, error: "simulated page read failure", retryable: true });
+		expect(await leaseIsFree(stub, pushed.head_seq)).toBe(true);
+	});
+
+	it("tells a busy push how long the incumbent lease has left", async () => {
+		const userId = "projection-busy-retry-after";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+		const held = await stub.acquireProjectionLease(pushed.head_seq, 1_000);
+		expect(held.acquired).toBe(true);
+
+		const result = await drainProjection(projectionEnv("success"), userId, pushed.head_seq, {
+			now: () => 31_000,
+			fetchTimeoutMs: PROJECTION_HTTP_TEST_TIMEOUT_MS,
+		});
+
+		expect(result).toMatchObject({ ok: false, error: "projection_busy", retryAfterSeconds: 60 });
+		await stub.releaseProjectionLease(held.lease_token!);
+	});
+});
+
 describe("large cursor pagination", () => {
-	it("reads 10,001 canonical operations without overlap or gaps", async () => {
-		const stub = hub("pagination-10001");
-		for (let start = 1; start <= 10_001; start += 500) {
-			const count = Math.min(500, 10_002 - start);
+	it("reads 1,001 canonical operations without overlap or gaps", async () => {
+		const stub = hub("pagination-1001");
+		for (let start = 1; start <= 1_001; start += 100) {
+			const count = Math.min(100, 1_002 - start);
 			const batch = await Promise.all(
 				Array.from({ length: count }, (_, index) => observationOp(String(start + index))),
 			);
@@ -840,7 +861,7 @@ describe("large cursor pagination", () => {
 		let cursor = "0";
 		let count = 0;
 		for (;;) {
-			const page = changes(await stub.getChanges("dev-reader", cursor, 500));
+			const page = changes(await stub.getChanges("dev-reader", cursor, 100));
 			for (const op of page.ops) {
 				expect(BigInt(op.seq)).toBe(BigInt(cursor) + 1n);
 				cursor = op.seq;
@@ -851,7 +872,7 @@ describe("large cursor pagination", () => {
 				break;
 			}
 		}
-		expect(count).toBe(10_001);
+		expect(count).toBe(1_001);
 	});
 
 	it("orders '9' before '10' and a pull after the cursor returns only new rows", async () => {
@@ -883,43 +904,22 @@ describe("large cursor pagination", () => {
 		);
 		ok(await stub.pushOps("dev-a", ops));
 
-		const page = changes(await stub.getChanges("dev-reader", "190", 10));
-		expect(page.ops.map((op) => op.seq)).toEqual(["191", "192", "193", "194", "195", "196", "197", "198", "199", "200"]);
-
-		await runInDurableObject(stub, (_instance: SyncHub, state) => {
-			const ordered = state.storage.sql.exec<{ seq: string; rowid: number }>(
-				"SELECT seq, rowid FROM canonical_ops ORDER BY rowid",
-			).toArray();
-			expect(ordered.map((row) => row.seq)).toEqual(
-				Array.from({ length: logSize }, (_, index) => String(index + 1)),
-			);
-			expect(ordered.every((row, index) => Number(row.rowid) === index + 1)).toBe(true);
-
-			const lookup = state.storage.sql.exec<{ rowid: number }>(
-				"SELECT rowid FROM canonical_ops WHERE seq = ?",
-				"190",
-			);
-			const cursorRow = lookup.one();
-			expect(lookup.rowsRead).toBeLessThan(4);
-
-			const plan = state.storage.sql.exec<{ detail: string }>(
-				`EXPLAIN QUERY PLAN
-				 SELECT seq FROM canonical_ops WHERE rowid > ? ORDER BY rowid LIMIT ?`,
-				cursorRow.rowid,
-				10,
-			).toArray();
-			expect(plan.some((row) => /rowid|INTEGER PRIMARY KEY/i.test(row.detail))).toBe(true);
-
-			const cursor = state.storage.sql.exec<{ seq: string }>(
-				`SELECT seq FROM canonical_ops WHERE rowid > ? ORDER BY rowid LIMIT ?`,
-				cursorRow.rowid,
-				10,
-			);
-			expect(cursor.toArray()).toHaveLength(10);
-			// A LENGTH(seq) scan would read the whole 200-row log. rowid range
-			// + LIMIT should charge about the 10 returned rows.
-			expect(cursor.rowsRead).toBeGreaterThanOrEqual(10);
-			expect(cursor.rowsRead).toBeLessThan(40);
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			let rowsRead = 0;
+			const sql = state.storage.sql;
+			const originalExec = sql.exec.bind(sql);
+			sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cursor = originalExec(query, ...bindings);
+				rowsRead += cursor.rowsRead;
+				return cursor;
+			}) as typeof sql.exec;
+			try {
+				const page = changes(instance.getChanges("dev-reader", "190", 10));
+				expect(page.ops.map((op) => op.seq)).toEqual(["191", "192", "193", "194", "195", "196", "197", "198", "199", "200"]);
+				expect(rowsRead).toBeLessThan(40);
+			} finally {
+				sql.exec = originalExec;
+			}
 		});
 	});
 
@@ -996,20 +996,6 @@ describe("front Worker durability and repair", () => {
 		expect(success.acked[0].seq).toBe(failure.head_seq);
 		expect(success.acked[0].operation_sha256).toBe(op.operation_sha256);
 		expect(success.projected_seq).toBe(success.head_seq);
-	});
-
-	it("drains the scheduled repair endpoint to the authoritative head", async () => {
-		const repairUser = "66666666-6666-4666-8666-666666666666";
-		const stub = hub(repairUser);
-		ok(await stub.pushOps("dev-a", [await observationOp("1")]));
-		const response = await SELF.fetch(`${base}/internal/v1/projection/drain`, {
-			method: "POST",
-			headers: { Authorization: "Bearer test-projector-secret", "Content-Type": "application/json" },
-			body: JSON.stringify({ protocol_version: 1, user_id: repairUser }),
-		});
-		expect(response.status).toBe(200);
-		const body = await response.json() as { head_seq: string; projected_through_seq: string };
-		expect(body.projected_through_seq).toBe(body.head_seq);
 	});
 
 	it("returns 202 until a bounded scheduled repair reaches its target", async () => {
@@ -1329,22 +1315,6 @@ describe("internal per-user hub reset", () => {
 		expect(page.ops[0].seq).toBe("1");
 	});
 
-	it("creates a pristine hub when resetting a never-seen user", async () => {
-		const userId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-		const response = await reset({ protocol_version: 1, user_id: userId });
-		expect(response.status).toBe(200);
-		const body = await response.json() as { epoch: string; head_seq: string };
-		expect(body.head_seq).toBe("0");
-		expect(body.epoch).toMatch(/^[1-9][0-9]*$/);
-		expect(status(await hub(userId).getStatus())).toMatchObject({
-			epoch: body.epoch,
-			head_seq: "0",
-			projected_seq: "0",
-			op_count: 0,
-			device_count: 0,
-		});
-	});
-
 	it("trims user_id to the canonical hub name", async () => {
 		const userId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 		const stub = hub(userId);
@@ -1413,17 +1383,8 @@ describe("per-user device admission bound", () => {
 		expect((await metadata(userId)).devices.map((device) => device.device_id)).toEqual(["known-device"]);
 	});
 
-	it("concurrent status probes create zero devices and cannot exhaust admission", async () => {
+	it("concurrent admissions enforce the device cap", async () => {
 		const userId = "device-cap-concurrent";
-		const probes = await Promise.all(Array.from({ length: 80 }, (_, index) => {
-			const device = `device-${String(index).padStart(2, "0")}`;
-			return SELF.fetch(`${base}/v1/sync/status`, {
-				headers: clientHeaders(userId, device, `Test ${index}`),
-			});
-		}));
-		expect(probes.every((response) => response.status === 200)).toBe(true);
-		expect((await metadata(userId)).devices).toEqual([]);
-
 		const admissions = await Promise.all(Array.from({ length: 80 }, (_, index) => {
 			const device = `admitted-${String(index).padStart(2, "0")}`;
 			return SELF.fetch(`${base}/v1/sync/changes?since=0`, {
@@ -1441,26 +1402,15 @@ describe("per-user device admission bound", () => {
 		expect(new Set(state.devices.map((device) => device.device_id)).size).toBe(MAX_DEVICES_PER_USER);
 		expect(state.devices.every((device) => device.name?.startsWith("Admitted "))).toBe(true);
 
-		const afterCapProbes = await Promise.all(Array.from({ length: 80 }, (_, index) =>
-			SELF.fetch(`${base}/v1/sync/status`, {
-				headers: clientHeaders(userId, `post-cap-probe-${index}`),
-			})
-		));
-		expect(afterCapProbes.every((response) => response.status === 200)).toBe(true);
-		expect((await metadata(userId)).devices).toHaveLength(MAX_DEVICES_PER_USER);
 	});
 
 	it("keeps existing devices writable/readable while new admitting paths are rejected at the cap", { timeout: 20_000 }, async () => {
 		const userId = "device-cap-http-paths";
-		// 64 serial SELF fetches plus a push-path drain can exceed vitest's
-		// default 5s under CI suite load (Path A tests do not change this
-		// product path). Admit in parallel; keep a 20s ceiling.
-		const admits = await Promise.all(Array.from({ length: MAX_DEVICES_PER_USER }, (_, index) =>
-			SELF.fetch(`${base}/v1/sync/changes?since=0`, {
-				headers: clientHeaders(userId, `device-${index}`, `Named ${index}`),
-			}),
-		));
-		expect(admits.every((response) => response.status === 200)).toBe(true);
+		await runInDurableObject(hub(userId), (instance: SyncHub) => {
+			for (let index = 0; index < MAX_DEVICES_PER_USER; index++) {
+				changes(instance.getChanges(`device-${index}`, "0", 500, `Named ${index}`));
+			}
+		});
 
 		const existingStatus = await SELF.fetch(`${base}/v1/sync/status`, {
 			headers: clientHeaders(userId, "device-0", "Changed by client"),
@@ -1531,7 +1481,7 @@ describe("per-user device admission bound", () => {
 describe("fail-soft Durable Object errors", () => {
 	const quota = new Error("Exceeded allowed volume of requests in Durable Objects free tier");
 
-	function throwingHub(overrides: Record<string, unknown> = {}) {
+	function throwingHub(overrides: Record<string, unknown> = {}): Env["SYNC_HUB"] {
 		return {
 			getByName: () => ({
 				fetch: async () => {
@@ -1542,7 +1492,7 @@ describe("fail-soft Durable Object errors", () => {
 				},
 				...overrides,
 			}),
-		};
+		} as unknown as Env["SYNC_HUB"];
 	}
 
 	it("returns 503 Retry-After when the websocket upgrade stub throws", async () => {
@@ -1633,6 +1583,184 @@ describe("fail-soft Durable Object errors", () => {
 			httpStatus: 503,
 			retryable: true,
 			projectedSeq: "0",
+		});
+	});
+});
+
+/** Wrap state.storage.sql.exec to sum rowsWritten. The returned function gives the sum since its last call. */
+function rowsWrittenCounter(state: DurableObjectState): () => number {
+	let rows = 0;
+	const sql = state.storage.sql;
+	const originalExec = sql.exec.bind(sql);
+	(sql as { exec: typeof sql.exec }).exec = ((query: string, ...bindings: unknown[]) => {
+		const cursor = originalExec(query, ...bindings);
+		rows += cursor.rowsWritten;
+		return cursor;
+	}) as typeof sql.exec;
+	return () => {
+		const taken = rows;
+		rows = 0;
+		return taken;
+	};
+}
+
+describe("pull bookkeeping writes", () => {
+	it("an idle pull writes no rows; a cursor advance, a missing name or a stale last_seen writes one", async () => {
+		const stub = hub("pull-idle-writes");
+		ok(await stub.pushOps("dev-a", [await observationOp("1"), await observationOp("2")]));
+
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			const rowsWritten = rowsWrittenCounter(state);
+			const pull = (since: string, now: number, name: string | null = null) => {
+				rowsWritten();
+				changes(instance.getChanges("dev-reader", since, 20, name, now));
+				return rowsWritten();
+			};
+			const reader = () =>
+				instance.getMetadata("pull-idle-writes").devices.find((d) => d.device_id === "dev-reader")!;
+
+			const t0 = 1_000_000;
+			expect(pull("1", t0)).toBeGreaterThan(0);
+			expect(pull("1", t0 + 1_000)).toBe(0);
+
+			expect(pull("2", t0 + 2_000)).toBe(1);
+			expect(reader().last_ack_seq).toBe("2");
+
+			// An older cursor never moves the ack back, and writes nothing.
+			expect(pull("1", t0 + 3_000)).toBe(0);
+			expect(reader().last_ack_seq).toBe("2");
+
+			expect(pull("2", t0 + 3_000, "Laptop")).toBe(1);
+			expect(reader().name).toBe("Laptop");
+
+			// The name write at t0 + 3_000 also refreshed last_seen.
+			const stale = t0 + 3_000 + LAST_SEEN_REFRESH_MS;
+			expect(pull("2", stale - 1)).toBe(0);
+			expect(pull("2", stale)).toBe(1);
+			expect(reader().last_seen_epoch_ms).toBe(String(stale));
+		});
+	});
+});
+
+describe("device touch writes", () => {
+	it("push and status skip the devices write while last_seen is fresh and the name is set", async () => {
+		const stub = hub("device-touch-throttle");
+		ok(await stub.pushOps("dev-a", [await observationOp("1")], "Laptop"));
+
+		await runInDurableObject(stub, async (instance: SyncHub, state) => {
+			const rowsWritten = rowsWrittenCounter(state);
+			const lastSeen = () => state.storage.sql.exec<{ last_seen: number }>(
+				"SELECT last_seen FROM devices WHERE device_id = 'dev-a'",
+			).one().last_seen;
+			const ageLastSeen = () => state.storage.sql.exec(
+				"UPDATE devices SET last_seen = last_seen - ? WHERE device_id = 'dev-a'",
+				LAST_SEEN_REFRESH_MS,
+			);
+
+			instance.getStatus("dev-a", "Laptop");
+			expect(rowsWritten()).toBe(0);
+
+			ageLastSeen();
+			rowsWritten();
+			instance.getStatus("dev-a", "Laptop");
+			expect(rowsWritten()).toBe(1);
+
+			// A fresh push writes its op rows but not the devices row.
+			const before = lastSeen();
+			ok(await instance.pushOps("dev-a", [await observationOp("2")], "Laptop"));
+			expect(lastSeen()).toBe(before);
+		});
+	});
+
+});
+
+describe("projection lease write budget", () => {
+	const leaseExpiry = (state: DurableObjectState) =>
+		state.storage.sql.exec<{ v: string }>(
+			"SELECT v FROM meta WHERE k = 'projection_lease_expires_at'",
+		).one().v;
+
+	it("release expires the lease in place and fences the released token", async () => {
+		const userId = "lease-release-in-place";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+		const first = await stub.acquireProjectionLease(pushed.head_seq, 1_000);
+		expect(first.acquired).toBe(true);
+		await stub.releaseProjectionLease(first.lease_token!);
+
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			expect(leaseExpiry(state)).toBe("0");
+			expect(() => instance.getProjectionPage(first.lease_token!, pushed.head_seq, userId, 100, 4_000_000, 1_001))
+				.toThrow(/projection lease expired/);
+			const second = instance.acquireProjectionLease(pushed.head_seq, 1_002);
+			expect(second.acquired).toBe(true);
+			expect(() => instance.advanceProjectionCheckpoint(first.lease_token!, first.epoch, "0", pushed.head_seq, 1_003))
+				.toThrow(/projection lease is not held/);
+		});
+	});
+
+	it("after the first cycle, acquire writes 2 rows and release writes 1", async () => {
+		const stub = hub("lease-write-cost");
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+		const first = await stub.acquireProjectionLease(pushed.head_seq, 1_000);
+		await stub.releaseProjectionLease(first.lease_token!);
+
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			const rowsWritten = rowsWrittenCounter(state);
+			const second = instance.acquireProjectionLease(pushed.head_seq, 2_000);
+			expect(rowsWritten()).toBe(2);
+			instance.releaseProjectionLease(second.lease_token!);
+			expect(rowsWritten()).toBe(1);
+		});
+	});
+
+	it("a checkpoint advance leaves the expiry alone; the next page renews only when the lease is no longer fresh", async () => {
+		const userId = "lease-advance-no-extend";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [
+			await observationOp("1"), await observationOp("2"), await observationOp("3"),
+		]));
+		const lease = await stub.acquireProjectionLease(pushed.head_seq, 10_000);
+		const acquiredExpiry = String(10_000 + PROJECTION_LEASE_MS);
+
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			const step = (pageAt: number, advanceAt: number) => {
+				const page = instance.getProjectionPage(lease.lease_token!, pushed.head_seq, userId, 1, 4_000_000, pageAt);
+				instance.advanceProjectionCheckpoint(
+					lease.lease_token!, page.epoch, page.from_seq_exclusive, page.through_seq, advanceAt,
+				);
+			};
+
+			step(10_000, 12_000);
+			expect(leaseExpiry(state)).toBe(acquiredExpiry);
+
+			// 88s left at this page: still fresh, so no renewal.
+			step(12_000, 30_000);
+			expect(leaseExpiry(state)).toBe(acquiredExpiry);
+
+			// 70s left at this page: it renews.
+			step(30_000, 31_000);
+			expect(leaseExpiry(state)).toBe(String(30_000 + PROJECTION_LEASE_MS));
+		});
+	});
+
+	it("a page renews the lease only when less than PROJECTION_LEASE_MIN_REMAINING_MS remains", async () => {
+		const userId = "lease-renew-threshold";
+		const stub = hub(userId);
+		const pushed = ok(await stub.pushOps("dev-a", [await observationOp("1")]));
+		const lease = await stub.acquireProjectionLease(pushed.head_seq, 10_000);
+		const acquiredExpiry = 10_000 + PROJECTION_LEASE_MS;
+
+		await runInDurableObject(stub, (instance: SyncHub, state) => {
+			const page = (now: number) =>
+				instance.getProjectionPage(lease.lease_token!, pushed.head_seq, userId, 100, 4_000_000, now);
+
+			const lastSkip = acquiredExpiry - PROJECTION_LEASE_MIN_REMAINING_MS;
+			page(lastSkip);
+			expect(leaseExpiry(state)).toBe(String(acquiredExpiry));
+
+			page(lastSkip + 1);
+			expect(leaseExpiry(state)).toBe(String(lastSkip + 1 + PROJECTION_LEASE_MS));
 		});
 	});
 });

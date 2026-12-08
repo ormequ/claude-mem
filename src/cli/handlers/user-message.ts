@@ -8,6 +8,7 @@ import {
 import { HOOK_EXIT_CODES } from '../../shared/hook-constants.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { shouldTrackProject } from '../../shared/should-track-project.js';
+import { projectsQueryString } from '../../shared/project-list.js';
 import { getProjectContext } from '../../utils/project-name.js';
 
 export const userMessageHandler: EventHandler = {
@@ -24,14 +25,14 @@ export const userMessageHandler: EventHandler = {
     // Use the same project-key resolution as SessionStart/capture (#2663, #3194).
     // Raw basename(cwd) fragments non-git subdir launches away from parent memory.
     const context = getProjectContext(cwd);
-    const projectsParam = context.allProjects.join(',');
+    const projectsQuery = projectsQueryString(context.allProjects);
     const colorsParam = input.platform === 'claude-code' ? '&colors=true' : '';
     const platformSourceParam = input.platform
       ? `&platformSource=${encodeURIComponent(normalizePlatformSource(input.platform))}`
       : '';
 
     const result = await executeWithWorkerFallback<string>(
-      `/api/context/inject?projects=${encodeURIComponent(projectsParam)}${colorsParam}${platformSourceParam}`,
+      `/api/context/inject?${projectsQuery}${colorsParam}${platformSourceParam}`,
       'GET',
     );
 
@@ -44,6 +45,7 @@ export const userMessageHandler: EventHandler = {
     // the platform adapter routes it (claude-code surfaces it inline, exactly
     // like the old stderr write, but inside the HookResult contract). This
     // handler MUST stay pure — no process.stderr.write / console.* / process.exit.
+    // fork: no Pro trial line in the banner (see fork-notes/install-defaults.md).
     const bannerText =
       "\n\n" + String.fromCodePoint(0x1F4DD) + " Claude-Mem Context Loaded\n\n" +
       output +
