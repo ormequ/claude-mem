@@ -1,6 +1,6 @@
 {
   "name": "@claude-mem/dsh",
-  "version": "15.9.0+fork.worker.20261105.1",
+  "version": "17.2.6+fork.worker.20261208.1",
   "private": true,
   "description": "First-party DeepSeek Harness memory integration, based on Bleed00/dsh-claude-mem",
   "type": "module",

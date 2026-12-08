@@ -26,9 +26,17 @@ export function getPromptVersionTag(): string | null {
   }
 }
 
-// Written, not merged: only the observer path calls this, and its observations come from the
-// XML parser, which carries no metadata of its own. The API and server-beta paths set their
-// own metadata keys through a different call and are untouched.
-export function buildObservationMetadata(promptVersion: string | null): string | null {
-  return promptVersion ? JSON.stringify({ prompt_version: promptVersion }) : null;
+// Merged into whatever metadata upstream derived for the observation (line anchors, tool-error
+// qualification — a JSON object string, or null). Only the observer path calls this. Unparseable
+// upstream metadata is kept as-is: the tag is a diagnostic, never worth losing a field for.
+export function buildObservationMetadata(promptVersion: string | null, base: string | null = null): string | null {
+  if (!promptVersion) return base;
+  if (base === null) return JSON.stringify({ prompt_version: promptVersion });
+  try {
+    const parsed: unknown = JSON.parse(base);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
+    return JSON.stringify({ ...(parsed as Record<string, unknown>), prompt_version: promptVersion });
+  } catch {
+    return base;
+  }
 }

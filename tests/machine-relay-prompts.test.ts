@@ -54,7 +54,7 @@ test('human_user_prompts view keeps exactly the rows the predicate keeps, and su
   const db = store.db;
   const sessionId = db.query(
     "INSERT INTO sdk_sessions (content_session_id, project, started_at, started_at_epoch) VALUES ('s1', 'p', 'x', 0) RETURNING id"
-  ).get() as { id: number };
+  ).all()[0] as { id: number };
   const insert = db.prepare(
     "INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch) VALUES (?, 's1', ?, ?, 'x', 0)"
   );

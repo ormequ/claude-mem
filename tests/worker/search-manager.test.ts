@@ -4,20 +4,37 @@ import { SearchManager } from '../../src/services/worker/SearchManager.js';
 import { SessionStore } from '../../src/services/sqlite/SessionStore.js';
 import { SessionSearch } from '../../src/services/sqlite/SessionSearch.js';
 
+function makeSearchManager({
+  search = {}, store = {}, chroma = null, formatter = {}, timeline = {}, recencyWindowMs,
+}: {
+  search?: object; store?: object; chroma?: object | null; formatter?: object; timeline?: object;
+  recencyWindowMs?: number;
+} = {}): SearchManager {
+  return new SearchManager(
+    { searchObservations: mock(() => []), searchSessions: mock(() => []), searchUserPrompts: mock(() => []), ...search } as any,
+    {
+      getObservationsByIds: mock(() => []), getSessionSummariesByIds: mock(() => []), getUserPromptsByIds: mock(() => []),
+      getProjectReadKeys: (projects: string[]) => projects, ...store,
+    } as any,
+    chroma as any, formatter as any, timeline as any, recencyWindowMs,
+  );
+}
+
+function observationRow(id: number, overrides: object = {}) {
+  return {
+    id, memory_session_id: `session-${id}`, project: 'search-project', text: null, type: 'discovery',
+    title: '', subtitle: null, facts: '[]', narrative: null, concepts: '[]', files_read: '[]', files_modified: '[]',
+    prompt_number: 1, discovery_tokens: 0, created_at: new Date().toISOString(), created_at_epoch: Date.now(),
+    ...overrides,
+  };
+}
+
 describe('SearchManager cross-harness hydration (platform_source ignored on reads)', () => {
   it('normalizes date_from/date_to filters into dateRange for worker search', async () => {
     const searchObservations = mock(() => []);
-    const manager = new SearchManager(
-      {
-        searchObservations,
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {} as any,
-      null,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations },
+    });
 
     await manager.search({
       type: 'observations',
@@ -35,24 +52,11 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   });
 
   it('ignores platformSource in Chroma observation where filter and SQLite hydration', async () => {
-    const observation = {
-      id: 5,
+    const observation = observationRow(5, {
       memory_session_id: 'cursor-memory-id',
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
       title: 'cursor overlap observation',
-      subtitle: null,
-      facts: '[]',
       narrative: 'cursor overlap narrative',
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
-      created_at: new Date().toISOString(),
-      created_at_epoch: Date.now(),
-    };
+    });
     const getObservationsByIds = mock(() => [observation]);
     const queryChroma = mock(() => Promise.resolve({
       ids: [observation.id],
@@ -66,21 +70,10 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       }],
     }));
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds,
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      store: { getObservationsByIds },
+      chroma: { queryChroma },
+    });
 
     const result = await manager.search({
       query: 'overlap',
@@ -96,7 +89,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
         { doc_type: 'observation' },
         { $or: [{ project: 'search-project' }, { merged_into_project: 'search-project' }] },
       ],
-    }, expect.any(Object), expect.any(Function));
+    }, expect.any(Object), expect.any(Function), expect.any(Number));
     const obsHydrationArg = getObservationsByIds.mock.calls[0][1];
     expect(obsHydrationArg).toEqual(expect.objectContaining({ project: 'search-project' }));
     expect(obsHydrationArg.platformSource).toBeUndefined();
@@ -104,24 +97,13 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   });
 
   it('renders date_desc search results newest day first', async () => {
-    const jan4 = {
-      id: 4,
+    const jan4 = observationRow(4, {
       memory_session_id: 'session-4',
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
       title: 'Older observation',
-      subtitle: null,
-      facts: '[]',
       narrative: 'older',
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
       created_at: '2025-01-04T10:00:00.000Z',
       created_at_epoch: Date.parse('2025-01-04T10:00:00.000Z'),
-    };
+    });
     const jan6 = {
       ...jan4,
       id: 6,
@@ -130,20 +112,13 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       created_at_epoch: Date.parse('2025-01-06T10:00:00.000Z'),
     };
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => [jan4, jan6]),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      { getProjectReadKeys: (projects: string[]) => projects } as any,
-      null,
-      {
+    const manager = makeSearchManager({
+      search: { searchObservations: mock(() => [jan4, jan6]) },
+      formatter: {
         formatSearchTableHeader: mock(() => '| h |'),
         formatObservationSearchRow: mock((obs: any) => ({ row: obs.title, time: '' })),
-      } as any,
-      {} as any,
-    );
+      },
+    });
 
     const result = await manager.search({
       project: 'search-project',
@@ -154,6 +129,43 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
 
     const text = result.content[0].text as string;
     expect(text.indexOf('### Jan 6')).toBeLessThan(text.indexOf('### Jan 4'));
+  });
+
+  it('keeps chronological text search in date order when the same file recurs', async () => {
+    const { FormattingService } = await import('../../src/services/worker/FormattingService.js');
+    const { ModeManager } = await import('../../src/services/domain/ModeManager.js');
+    ModeManager.getInstance().loadMode('code');
+    const store = new SessionStore(':memory:');
+    try {
+      const manager = new SearchManager(new SessionSearch(store.db), store, null, new FormattingService(), {} as any);
+      const insert = store.db.prepare(`
+        INSERT INTO observations (memory_session_id, project, type, title, files_modified, created_at, created_at_epoch)
+        VALUES (?, 'search-project', 'feature', ?, ?, ?, ?)
+      `);
+      const sessionId = store.createSDKSession('search-content', 'search-project', 'Search fixture');
+      store.updateMemorySessionId(sessionId, 'search-memory');
+      for (const [hour, title, file] of [
+        [10, 'First revision', 'src/a.ts'],
+        [11, 'Related revision', 'src/b.ts'],
+        [12, 'Final revision', 'src/a.ts'],
+        [13, 'Follow-up revision', 'src/a.ts'],
+      ] as const) {
+        const createdAt = new Date(2026, 0, 4, hour);
+        insert.run('search-memory', title, JSON.stringify([file]), createdAt.toISOString(), createdAt.getTime());
+      }
+
+      const ascend = await manager.search({ project: 'search-project', orderBy: 'date_asc', limit: '4' });
+      const descend = await manager.search({ project: 'search-project', orderBy: 'date_desc', limit: '4' });
+      const revisions = (result: typeof ascend) => result.content[0].text.match(/\b(?:First|Related|Final|Follow-up) revision\b/g);
+      expect(revisions(ascend)).toEqual(['First revision', 'Related revision', 'Final revision', 'Follow-up revision']);
+      expect(revisions(descend)).toEqual(['Follow-up revision', 'Final revision', 'Related revision', 'First revision']);
+      // Adjacent rows for the same file still share a heading and table.
+      const contiguous = await manager.search({ project: 'search-project', orderBy: 'date_desc', limit: '2' });
+      expect(revisions(contiguous)).toEqual(['Follow-up revision', 'Final revision']);
+      expect(contiguous.content[0].text.match(/\*\*src\/a\.ts\*\*/g)).toHaveLength(1);
+    } finally {
+      store.close();
+    }
   });
 
   it('keeps Chroma at its candidate batch, hydrates in the requested date order, and adds FTS matches selected by date', async () => {
@@ -173,21 +185,19 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       ],
     }));
 
-    const manager = new SearchManager(
-      {
+    const manager = makeSearchManager({
+      search: {
         searchObservations,
         searchSessions,
         searchUserPrompts,
-      } as any,
-      {
+      },
+      store: {
         getObservationsByIds,
         getSessionSummariesByIds,
         getUserPromptsByIds,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+      },
+      chroma: { queryChroma },
+    });
 
     await manager.search({
       query: 'trading',
@@ -196,7 +206,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       limit: 5,
     });
 
-    expect(queryChroma).toHaveBeenCalledWith('trading', 100, undefined, expect.any(Object), expect.any(Function));
+    expect(queryChroma).toHaveBeenCalledWith('trading', 100, undefined, expect.any(Object), expect.any(Function), expect.any(Number));
     expect(getObservationsByIds).toHaveBeenCalledWith([11], expect.objectContaining({ orderBy: 'date_asc' }));
     expect(getSessionSummariesByIds).toHaveBeenCalledWith([22], expect.objectContaining({ orderBy: 'date_asc' }));
     expect(getUserPromptsByIds).toHaveBeenCalledWith([33], expect.objectContaining({ orderBy: 'date_asc' }));
@@ -208,24 +218,12 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   // #4135: Chroma picks its candidates by relevance, so the newest match can sit outside them.
   it('returns and renders first the newest keyword match that is outside the Chroma candidates (date_desc)', async () => {
     const dayMs = 24 * 60 * 60 * 1000;
-    const makeRow = (id: number, title: string, epoch: number) => ({
-      id,
-      memory_session_id: `session-${id}`,
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
+    const makeRow = (id: number, title: string, epoch: number) => (observationRow(id, {
       title,
-      subtitle: null,
-      facts: '[]',
       narrative: title,
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
       created_at: new Date(epoch).toISOString(),
       created_at_epoch: epoch,
-    });
+    }));
     const olderChromaCandidate = makeRow(11, 'Older semantic match', Date.now() - 10 * dayMs);
     const newestKeywordMatch = makeRow(99, 'Newest keyword match', Date.now() - dayMs);
     const queryChroma = mock(() => Promise.resolve({
@@ -234,24 +232,15 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       metadatas: [{ sqlite_id: olderChromaCandidate.id, doc_type: 'observation', created_at_epoch: olderChromaCandidate.created_at_epoch }],
     }));
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => [newestKeywordMatch]),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => [olderChromaCandidate]),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
-      } as any,
-      { queryChroma } as any,
-      {
+    const manager = makeSearchManager({
+      search: { searchObservations: mock(() => [newestKeywordMatch]) },
+      store: { getObservationsByIds: mock(() => [olderChromaCandidate]) },
+      chroma: { queryChroma },
+      formatter: {
         formatSearchTableHeader: mock(() => '| h |'),
         formatObservationSearchRow: mock((obs: any) => ({ row: obs.title, time: '' })),
-      } as any,
-      {} as any,
-    );
+      },
+    });
 
     const newestOnly = await manager.search({ query: 'trading', type: 'observations', orderBy: 'date_desc', format: 'json', limit: 1 });
     expect(newestOnly.observations.map((o: { id: number }) => o.id)).toEqual([newestKeywordMatch.id]);
@@ -264,24 +253,12 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
 
   it('renders relevance-ordered unified results with the most relevant day first, not oldest first', async () => {
     const dayMs = 24 * 60 * 60 * 1000;
-    const makeRow = (id: number, title: string, epoch: number) => ({
-      id,
-      memory_session_id: `session-${id}`,
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
+    const makeRow = (id: number, title: string, epoch: number) => (observationRow(id, {
       title,
-      subtitle: null,
-      facts: '[]',
       narrative: title,
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
       created_at: new Date(epoch).toISOString(),
       created_at_epoch: epoch,
-    });
+    }));
     const mostRelevantNewer = makeRow(1, 'Most relevant match', Date.now() - dayMs);
     const lessRelevantOlder = makeRow(2, 'Less relevant match', Date.now() - 10 * dayMs);
     const queryChroma = mock(() => Promise.resolve({
@@ -293,20 +270,14 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       ],
     }));
 
-    const manager = new SearchManager(
-      { searchObservations: mock(() => []), searchSessions: mock(() => []), searchUserPrompts: mock(() => []) } as any,
-      {
-        getObservationsByIds: mock(() => [lessRelevantOlder, mostRelevantNewer]),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
-      } as any,
-      { queryChroma } as any,
-      {
+    const manager = makeSearchManager({
+      store: { getObservationsByIds: mock(() => [lessRelevantOlder, mostRelevantNewer]) },
+      chroma: { queryChroma },
+      formatter: {
         formatSearchTableHeader: mock(() => '| h |'),
         formatObservationSearchRow: mock((obs: any) => ({ row: obs.title, time: '' })),
-      } as any,
-      {} as any,
-    );
+      },
+    });
 
     const rendered = await manager.search({ query: 'trading', type: 'observations', format: 'text', limit: 5 });
     const text = rendered.content[0].text as string;
@@ -325,18 +296,9 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
     const newerVagueMatch = 22;
     const now = Date.now();
 
-    const makeManager = (getObservationsByIds: any) => new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds,
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      {
+    const makeManager = (getObservationsByIds: any) => makeSearchManager({
+      store: { getObservationsByIds },
+      chroma: {
         queryChroma: mock(() => Promise.resolve({
           // Chroma's own order: the exact match ranks first despite being older.
           ids: [olderExactMatch, newerVagueMatch],
@@ -346,10 +308,8 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
             { sqlite_id: newerVagueMatch, doc_type: 'observation', created_at_epoch: now },
           ],
         })),
-      } as any,
-      {} as any,
-      {} as any,
-    );
+      },
+    });
 
     const searchHydrate = mock(() => []);
     await makeManager(searchHydrate).searchObservations({ query: 'exact phrase', limit: 1 });
@@ -406,21 +366,10 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       }],
     }));
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds,
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      store: { getSessionSummariesByIds },
+      chroma: { queryChroma },
+    });
 
     const result = await manager.search({
       query: 'overlap',
@@ -436,7 +385,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
         { doc_type: 'session_summary' },
         { $or: [{ project: 'search-project' }, { merged_into_project: 'search-project' }] },
       ],
-    }, expect.any(Object), expect.any(Function));
+    }, expect.any(Object), expect.any(Function), expect.any(Number));
     expect(getSessionSummariesByIds).toHaveBeenCalledWith([session.id], {
       orderBy: 'relevance',
       project: 'search-project',
@@ -470,21 +419,10 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       }],
     }));
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds,         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      store: { getUserPromptsByIds },
+      chroma: { queryChroma },
+    });
 
     const result = await manager.search({
       query: 'overlap',
@@ -505,24 +443,11 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   });
 
   it('ignores platformSource in getTimelineByQuery auto-mode hydration', async () => {
-    const observation = {
-      id: 8,
+    const observation = observationRow(8, {
       memory_session_id: 'cursor-memory-id',
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
       title: 'cursor timeline anchor',
-      subtitle: null,
-      facts: '[]',
       narrative: 'cursor timeline narrative',
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
-      created_at: new Date().toISOString(),
-      created_at_epoch: Date.now(),
-    };
+    });
     const searchObservations = mock(() => [observation]);
     const getTimelineAroundObservation = mock(() => ({
       observations: [],
@@ -530,22 +455,11 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       prompts: [],
     }));
 
-    const manager = new SearchManager(
-      {
-        searchObservations,
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-        getTimelineAroundObservation,
-      } as any,
-      null,
-      {} as any,
-      { filterByDepth: mock(() => []) } as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations },
+      store: { getTimelineAroundObservation },
+      timeline: { filterByDepth: mock(() => []) },
+    });
 
     await manager.getTimelineByQuery({
       query: 'timeline',
@@ -570,25 +484,99 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
     );
   });
 
-  it('falls back to unscoped SQLite/FTS when unscoped Chroma returns zero matches', async () => {
-    const observation = {
-      id: 12,
-      memory_session_id: 'unscoped-memory-id',
+  // FORK: upstream's platform-scoped variant; the platform is dropped, the fallback stays.
+  it('falls back to SQLite/FTS without a platform scope when Chroma returns zero matches', async () => {
+    const observation = observationRow(9, {
+      memory_session_id: 'cursor-memory-id',
+      title: 'cursor fallback observation',
+      narrative: 'cursor fallback narrative',
+    });
+    const session = {
+      id: 10,
+      memory_session_id: 'cursor-memory-id',
       project: 'search-project',
-      text: null,
-      type: 'discovery',
-      title: 'unscoped fallback observation',
-      subtitle: null,
-      facts: '[]',
-      narrative: 'unscoped fallback narrative',
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
+      request: 'cursor fallback session',
+      investigated: null,
+      learned: null,
+      completed: null,
+      next_steps: null,
+      files_read: null,
+      files_edited: null,
+      notes: null,
       prompt_number: 1,
       discovery_tokens: 0,
       created_at: new Date().toISOString(),
       created_at_epoch: Date.now(),
     };
+    const prompt = {
+      id: 11,
+      content_session_id: 'shared-raw-id',
+      prompt_number: 1,
+      prompt_text: 'cursor fallback prompt',
+      project: 'search-project',
+      platform_source: 'cursor',
+      created_at: new Date().toISOString(),
+      created_at_epoch: Date.now(),
+    };
+    const searchObservations = mock(() => [observation]);
+    const searchSessions = mock(() => [session]);
+    const searchUserPrompts = mock(() => [prompt]);
+    const queryChroma = mock(() => Promise.resolve({
+      ids: [],
+      distances: [],
+      metadatas: [],
+    }));
+
+    const manager = makeSearchManager({
+      search: {
+        searchObservations,
+        searchSessions,
+        searchUserPrompts,
+      },
+      chroma: { queryChroma },
+    });
+    const telemetry = {};
+
+    const result = await manager.search({
+      query: 'legacy metadata',
+      project: 'search-project',
+      platformSource: 'cursor',
+      format: 'json',
+      limit: 10,
+    }, telemetry);
+
+    expect(searchObservations).toHaveBeenCalledWith('legacy metadata', expect.objectContaining({
+      project: 'search-project',
+    }));
+    expect((searchObservations.mock.calls[0] as any[])[1].platformSource).toBeUndefined();
+    expect(searchSessions).toHaveBeenCalledWith('legacy metadata', expect.objectContaining({
+      project: 'search-project',
+    }));
+    expect((searchSessions.mock.calls[0] as any[])[1].platformSource).toBeUndefined();
+    expect(searchUserPrompts).toHaveBeenCalledWith('legacy metadata', expect.objectContaining({
+      project: 'search-project',
+    }));
+    expect((searchUserPrompts.mock.calls[0] as any[])[1].platformSource).toBeUndefined();
+    expect(result).toEqual(expect.objectContaining({
+      observations: [observation],
+      sessions: [session],
+      prompts: [prompt],
+      totalResults: 3,
+    }));
+    expect(telemetry).toEqual(expect.objectContaining({
+      result_count: 3,
+      search_strategy: 'fts',
+      chroma_available: true,
+      fallback_reason: 'chroma_zero_results',
+    }));
+  });
+
+  it('falls back to unscoped SQLite/FTS when unscoped Chroma returns zero matches', async () => {
+    const observation = observationRow(12, {
+      memory_session_id: 'unscoped-memory-id',
+      title: 'unscoped fallback observation',
+      narrative: 'unscoped fallback narrative',
+    });
     const searchObservations = mock(() => [observation]);
     const searchSessions = mock(() => []);
     const searchUserPrompts = mock(() => []);
@@ -598,21 +586,14 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       metadatas: [],
     }));
 
-    const manager = new SearchManager(
-      {
+    const manager = makeSearchManager({
+      search: {
         searchObservations,
         searchSessions,
         searchUserPrompts,
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+      },
+      chroma: { queryChroma },
+    });
     const telemetry = {};
 
     const result = await manager.search({
@@ -634,24 +615,13 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   });
 
   it('falls back to FTS5 when Chroma returns candidates but none survive the date-range filter', async () => {
-    const observation = {
-      id: 13,
+    const observation = observationRow(13, {
       memory_session_id: 'old-memory-id',
-      project: 'search-project',
-      text: null,
-      type: 'discovery',
       title: 'old glossary observation',
-      subtitle: null,
-      facts: '[]',
       narrative: 'old glossary narrative',
-      concepts: '[]',
-      files_read: '[]',
-      files_modified: '[]',
-      prompt_number: 1,
-      discovery_tokens: 0,
       created_at: new Date(0).toISOString(),
       created_at_epoch: 0,
-    };
+    });
     const searchObservations = mock(() => [observation]);
     const searchSessions = mock(() => []);
     const searchUserPrompts = mock(() => []);
@@ -670,21 +640,14 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
       }],
     }));
 
-    const manager = new SearchManager(
-      {
+    const manager = makeSearchManager({
+      search: {
         searchObservations,
         searchSessions,
         searchUserPrompts,
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+      },
+      chroma: { queryChroma },
+    });
 
     const result = await manager.search({
       query: 'glossary',
@@ -706,22 +669,10 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   // metadata filters are exact, so every stored spelling is passed to Chroma.
   it('hands Chroma every stored spelling of the project', async () => {
     const queryChroma = mock(() => Promise.resolve({ ids: [], distances: [], metadatas: [] }));
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
-        getProjectReadKeys: () => ['pasteypal', 'PasteyPal'],
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      store: { getProjectReadKeys: () => ['pasteypal', 'PasteyPal'] },
+      chroma: { queryChroma },
+    });
 
     await manager.search({ query: 'overlap', type: 'observations', project: 'pasteypal', format: 'json', limit: 10 });
 
@@ -731,7 +682,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
         { doc_type: 'observation' },
         { $or: [{ project: spellings }, { merged_into_project: spellings }] },
       ],
-    }, expect.any(Object), expect.any(Function));
+    }, expect.any(Object), expect.any(Function), expect.any(Number));
   });
 
   // Gate P2-5: a checkout's search covers every key it reads (its current key
@@ -746,22 +697,13 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
     }));
     const getProjectReadKeys = mock((projects: string[]) => [...projects, 'old-folder']);
     const getObservationsByIds = mock(() => [observation]);
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
+    const manager = makeSearchManager({
+      store: {
         getObservationsByIds,
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
         getProjectReadKeys,
-      } as any,
-      { queryChroma } as any,
-      {} as any,
-      {} as any,
-    );
+      },
+      chroma: { queryChroma },
+    });
 
     await manager.search({ query: 'overlap', type: 'observations', project: 'acme/api', projects: 'api,acme/api', format: 'json', limit: 10 });
 
@@ -772,7 +714,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
         { doc_type: 'observation' },
         { $or: [{ project: keys }, { merged_into_project: keys }] },
       ],
-    }, expect.any(Object), expect.any(Function));
+    }, expect.any(Object), expect.any(Function), expect.any(Number));
     expect(getObservationsByIds).toHaveBeenCalledWith([observation.id], expect.objectContaining({
       projects: ['acme/api', 'api', 'old-folder'],
     }));
@@ -790,17 +732,17 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
     }));
     const getProjectReadKeys = mock((projects: string[]) => [...projects, 'old-folder']);
     const getObservationsByIds = mock(() => [observation]);
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => []),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      { getObservationsByIds, getProjectReadKeys } as any,
-      { queryChroma } as any,
-      { formatTableHeader: () => '', formatObservationIndex: () => '' } as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      store: {
+        getObservationsByIds,
+        getProjectReadKeys,
+      },
+      chroma: { queryChroma },
+      formatter: {
+        formatTableHeader: () => '',
+        formatObservationIndex: () => '',
+      },
+    });
 
     await manager.searchObservations({ query: 'overlap', projects: ['api', 'acme/api'] });
 
@@ -811,7 +753,7 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
         { doc_type: 'observation' },
         { $or: [{ project: keys }, { merged_into_project: keys }] },
       ],
-    }, undefined, expect.any(Function));
+    }, expect.any(Object), expect.any(Function), expect.any(Number));
     expect(getObservationsByIds).toHaveBeenCalledWith([observation.id], expect.objectContaining({
       projects: ['api', 'acme/api', 'old-folder'],
     }));
@@ -821,22 +763,10 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
   // path without a catch, so a query that broke both surfaced as a failed
   // request instead of an empty answer (the Chroma-less path already caught).
   it('answers instead of throwing when Chroma fails and the keyword fallback fails too', async () => {
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => { throw new Error('Expression tree is too large (maximum depth 1000)'); }),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
-        getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma: mock(() => Promise.reject(new Error('chroma-mcp tool "chroma_query_documents" returned error'))) } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations: mock(() => { throw new Error('Expression tree is too large (maximum depth 1000)'); }) },
+      chroma: { queryChroma: mock(() => Promise.reject(new Error('chroma-mcp tool "chroma_query_documents" returned error'))) },
+    });
 
     const result = await manager.search({ query: 'a pasted wall of text', format: 'json', limit: 10 });
 
@@ -845,24 +775,11 @@ describe('SearchManager cross-harness hydration (platform_source ignored on read
 });
 
 describe('SearchManager searchObservations date grouping', () => {
-  const makeObservation = (id: number, title: string, createdAt: string) => ({
-    id,
-    memory_session_id: `session-${id}`,
-    project: 'search-project',
-    text: null,
-    type: 'discovery',
+  const makeObservation = (id: number, title: string, createdAt: string) => (observationRow(id, {
     title,
-    subtitle: null,
-    facts: '[]',
-    narrative: null,
-    concepts: '[]',
-    files_read: '[]',
-    files_modified: '[]',
-    prompt_number: 1,
-    discovery_tokens: 0,
     created_at: createdAt,
     created_at_epoch: new Date(createdAt).getTime(),
-  });
+  }));
 
   it('renders results under day headers so older results are not undated', async () => {
     const { FormattingService } = await import('../../src/services/worker/FormattingService.js');
@@ -871,17 +788,10 @@ describe('SearchManager searchObservations date grouping', () => {
     const april = makeObservation(1, 'April observation', '2026-04-10T12:00:00Z');
     const august = makeObservation(2, 'August observation', '2026-08-22T12:00:00Z');
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => [august, april]),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {} as any,
-      null,
-      new FormattingService(),
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations: mock(() => [august, april]) },
+      formatter: new FormattingService(),
+    });
 
     const result = await manager.searchObservations({ query: 'observation' });
     const text = result.content[0].text;
@@ -903,17 +813,10 @@ describe('SearchManager searchObservations date grouping', () => {
     const august = makeObservation(1, 'August observation', '2026-08-22T12:00:00Z');
     const april = makeObservation(2, 'April observation', '2026-04-10T12:00:00Z');
 
-    const manager = new SearchManager(
-      {
-        searchObservations: mock(() => [august, april]),
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {} as any,
-      null,
-      new FormattingService(),
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations: mock(() => [august, april]) },
+      formatter: new FormattingService(),
+    });
 
     const result = await manager.searchObservations({ query: 'observation' });
     const text = result.content[0].text;
@@ -926,24 +829,12 @@ describe('SearchManager searchObservations date grouping', () => {
 });
 
 describe('SearchManager per-category SQLite supplement (unified /api/search path)', () => {
-  const observation = {
-    id: 21,
+  const observation = observationRow(21, {
     memory_session_id: 'memory-21',
     project: 'supplement-project',
-    text: null,
-    type: 'discovery',
     title: 'fts supplement observation',
-    subtitle: null,
-    facts: '[]',
     narrative: 'found via fts supplement',
-    concepts: '[]',
-    files_read: '[]',
-    files_modified: '[]',
-    prompt_number: 1,
-    discovery_tokens: 0,
-    created_at: new Date().toISOString(),
-    created_at_epoch: Date.now(),
-  };
+  });
   const userPrompt = {
     id: 7,
     content_session_id: 'session-7',
@@ -961,28 +852,27 @@ describe('SearchManager per-category SQLite supplement (unified /api/search path
     }));
   }
 
-  it('supplements empty observations from SQLite FTS when Chroma only surfaces prompts (CJK query)', async () => {
+  it('fills observations from SQLite FTS when Chroma only surfaces prompts (CJK query)', async () => {
     const searchObservations = mock(() => [observation]);
     const searchSessions = mock(() => []);
     const searchUserPrompts = mock(() => []);
     const getUserPromptsByIds = mock(() => [userPrompt]);
 
-    const manager = new SearchManager(
-      { searchObservations, searchSessions, searchUserPrompts } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds,         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma: chromaReturningOnlyPrompt(userPrompt.id) } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: {
+        searchObservations,
+        searchSessions,
+        searchUserPrompts,
+      },
+      store: { getUserPromptsByIds },
+      chroma: { queryChroma: chromaReturningOnlyPrompt(userPrompt.id) },
+    });
 
     const telemetry = {};
     const result = await manager.search({ query: 'テスト', format: 'json', limit: 10 }, telemetry);
 
-    expect(searchObservations).toHaveBeenCalledWith('テスト', expect.objectContaining({ limit: 10 }));
+    // Relevance order fuses the keyword leg, read to KEYWORD_LEG_CANDIDATES (#6539).
+    expect(searchObservations).toHaveBeenCalledWith('テスト', expect.objectContaining({ limit: 100, orderBy: 'relevance' }));
     expect(result.observations).toEqual([observation]);
     expect(result.prompts).toEqual([userPrompt]);
     expect(result.totalResults).toBe(2);
@@ -990,32 +880,31 @@ describe('SearchManager per-category SQLite supplement (unified /api/search path
       result_count: 2,
       search_strategy: 'hybrid',
       chroma_available: true,
-      fallback_reason: 'chroma_zero_results',
+      fallback_reason: 'none',
     }));
   });
 
-  it('does not touch SQLite when every requested category already has Chroma matches', async () => {
+  it('reads the keyword leg even when Chroma fills every requested category, and counts a row both legs rank once', async () => {
     const searchObservations = mock(() => [observation]);
     const searchSessions = mock(() => []);
-    const searchUserPrompts = mock(() => []);
+    const searchUserPrompts = mock(() => [userPrompt]);
     const getUserPromptsByIds = mock(() => [userPrompt]);
 
-    const manager = new SearchManager(
-      { searchObservations, searchSessions, searchUserPrompts } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds,         getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma: chromaReturningOnlyPrompt(userPrompt.id) } as any,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: {
+        searchObservations,
+        searchSessions,
+        searchUserPrompts,
+      },
+      store: { getUserPromptsByIds },
+      chroma: { queryChroma: chromaReturningOnlyPrompt(userPrompt.id) },
+    });
 
     const result = await manager.search({ query: 'テスト', type: 'prompts', format: 'json', limit: 10 });
 
+    // Before #6539 a full Chroma page kept the keyword leg out of relevance order.
     expect(searchObservations).not.toHaveBeenCalled();
-    expect(searchUserPrompts).not.toHaveBeenCalled();
+    expect(searchUserPrompts).toHaveBeenCalledTimes(1);
     expect(result.prompts).toEqual([userPrompt]);
     expect(result.totalResults).toBe(1);
   });
@@ -1112,9 +1001,8 @@ describe('SearchManager dates survive a host whose date formatter cannot initial
   });
 
   it('renders recent session context instead of failing', async () => {
-    const manager = new SearchManager(
-      {} as any,
-      {
+    const manager = makeSearchManager({
+      store: {
         getRecentSessionsWithStatus: () => [
           { memory_session_id: 'summarized', has_summary: true, status: 'completed', started_at: ts, user_prompt: 'one' },
           { memory_session_id: 'running', has_summary: false, status: 'active', started_at: ts, user_prompt: 'two' },
@@ -1122,11 +1010,8 @@ describe('SearchManager dates survive a host whose date formatter cannot initial
         ],
         getSummaryForSession: () => ({ request: 'Fix the worker', created_at: ts, prompt_number: 1 }),
         getObservationsForSession: () => [],
-      } as any,
-      null,
-      {} as any,
-      {} as any,
-    );
+      },
+    });
 
     const rendered = await manager.getRecentContext({ project: 'dates-project', limit: 3 });
     const text = rendered.content[0].text as string;
@@ -1135,15 +1020,9 @@ describe('SearchManager dates survive a host whose date formatter cannot initial
   });
 
   it('renders timeline anchor matches instead of failing', async () => {
-    const manager = new SearchManager(
-      {
-        searchObservations: () => [{ id: 7, title: 'Anchor', subtitle: null, type: 'bugfix', created_at_epoch: Date.parse(ts) }],
-      } as any,
-      {} as any,
-      null,
-      {} as any,
-      {} as any,
-    );
+    const manager = makeSearchManager({
+      search: { searchObservations: () => [{ id: 7, title: 'Anchor', subtitle: null, type: 'bugfix', created_at_epoch: Date.parse(ts) }] },
+    });
 
     const rendered = await manager.getTimelineByQuery({ query: 'anchor', mode: 'interactive' });
     const text = rendered.content[0].text as string;
@@ -1172,29 +1051,29 @@ describe('SearchManager recency window wiring (#4770)', () => {
     const getObservationsByIds = mock((ids: number[]) =>
       ids.map(id => ({ id, created_at_epoch: id === 101 ? newEpoch : oldEpoch }))
     );
-    const sessionStore = {
-      getObservationsByIds,
-      getSessionSummariesByIds: mock(() => []),
-      getUserPromptsByIds: mock(() => []),
-      getProjectReadKeys: (projects: string[]) => projects,
-    };
-    const sessionSearch = {
-      searchObservations: mock(() => []),
-      searchSessions: mock(() => []),
-      searchUserPrompts: mock(() => []),
-    };
-    const manager = recencyWindowMs === undefined
-      ? new SearchManager(sessionSearch as any, sessionStore as any, { queryChroma } as any, {} as any, {} as any)
-      : new SearchManager(sessionSearch as any, sessionStore as any, { queryChroma } as any, {} as any, {} as any, recencyWindowMs);
+    const manager = makeSearchManager({
+      store: { getObservationsByIds },
+      chroma: { queryChroma },
+      recencyWindowMs,
+    });
     return { manager, queryChroma, getObservationsByIds };
   }
 
   const keptIds = (rows: Array<{ id: number }>) => rows.map(row => row.id);
 
-  it('keeps the shipped 90-day window when the constructor gets no window (unified search)', async () => {
+  // A typed relevance search ranks Chroma matches of any age (#6758); the
+  // window applies to the per-prompt injection search (`recencyWindow`).
+  it('keeps the shipped 90-day window when the constructor gets no window (injection search)', async () => {
+    const { manager } = makeManager();
+    const results = await manager.search({ query: 'memory', type: 'observations', limit: 10, format: 'json' },
+      undefined, { recencyWindow: true });
+    expect(keptIds(results.observations)).toEqual([101]);
+  });
+
+  it('keeps every match for a typed relevance search (unified search)', async () => {
     const { manager } = makeManager();
     const results = await manager.search({ query: 'memory', type: 'observations', limit: 10, format: 'json' });
-    expect(keptIds(results.observations)).toEqual([101]);
+    expect(keptIds(results.observations)).toEqual([101, 102]);
   });
 
   it('keeps every match when the window is disabled with 0 (unified search)', async () => {
@@ -1203,26 +1082,27 @@ describe('SearchManager recency window wiring (#4770)', () => {
     expect(keptIds(results.observations)).toEqual([101, 102]);
   });
 
-  it('honors a custom window of 30 days (unified search)', async () => {
+  it('honors a custom window of 30 days (injection search)', async () => {
     const { manager } = makeManager(30 * DAY_MS);
-    const results = await manager.search({ query: 'memory', type: 'observations', limit: 10, format: 'json' });
+    const results = await manager.search({ query: 'memory', type: 'observations', limit: 10, format: 'json' },
+      undefined, { recencyWindow: true });
     expect(keptIds(results.observations)).toEqual([101]);
   });
 
   it('keeps every match when the window is disabled with 0 (hybridSemanticHydrate)', async () => {
-    const { manager } = makeManager(0);
+    const { manager, getObservationsByIds } = makeManager(0);
     const rows = await (manager as any).hybridSemanticHydrate(
       'memory', 'observation', undefined, undefined,
-      (ids: number[]) => ids.map(id => ({ id }))
+      getObservationsByIds
     );
     expect(keptIds(rows)).toEqual([101, 102]);
   });
 
   it('honors a custom window of 30 days (hybridSemanticHydrate)', async () => {
-    const { manager } = makeManager(30 * DAY_MS);
+    const { manager, getObservationsByIds } = makeManager(30 * DAY_MS);
     const rows = await (manager as any).hybridSemanticHydrate(
       'memory', 'observation', undefined, undefined,
-      (ids: number[]) => ids.map(id => ({ id }))
+      getObservationsByIds
     );
     expect(keptIds(rows)).toEqual([101]);
   });
@@ -1235,5 +1115,34 @@ describe('SearchManager recency window wiring (#4770)', () => {
     const custom = makeManager(30 * DAY_MS);
     const customResult = await custom.manager.getOrchestrator().search({ query: 'memory', type: 'observations' });
     expect(keptIds(customResult.results.observations)).toEqual([101]);
+  });
+});
+
+describe('SearchManager obs_type category scope', () => {
+  const resolve = (type: unknown, obsType: unknown) =>
+    (makeSearchManager() as unknown as {
+      resolveTypeFilters(t: unknown, o: unknown): { category: unknown; effectiveObsType: unknown };
+    }).resolveTypeFilters(type, obsType);
+
+  it('scopes a non-empty obs_type to observations', () => {
+    expect(resolve(null, 'bugfix')).toEqual({ category: 'observations', effectiveObsType: ['bugfix'] });
+  });
+
+  it('keeps a blank repeated obs_type as no filter', () => {
+    expect(resolve(null, ['', ''])).toEqual({ category: null, effectiveObsType: ['', ''] });
+    expect(resolve(null, [',', ''])).toEqual({ category: null, effectiveObsType: [',', ''] });
+    expect(resolve(null, [',,', ' '])).toEqual({ category: null, effectiveObsType: [',,', ' '] });
+    expect(resolve(null, ' , ')).toEqual({ category: null, effectiveObsType: ' , ' });
+  });
+
+  it('trims repeated obs_type values without splitting on commas', () => {
+    expect(resolve(null, [' bugfix ', 'type,with,commas'])).toEqual({
+      category: 'observations',
+      effectiveObsType: ['bugfix', 'type,with,commas'],
+    });
+  });
+
+  it('leaves the category selector alone when type names one', () => {
+    expect(resolve('sessions', 'bugfix')).toEqual({ category: 'sessions', effectiveObsType: 'bugfix' });
   });
 });

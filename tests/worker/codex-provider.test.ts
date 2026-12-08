@@ -3,7 +3,7 @@ import { CodexProvider, classifyCodexError, CODEX_EXIT_REPORT_LINES } from '../.
 import { logger } from '../../src/utils/logger.js';
 import { CODEX_SETUP_REQUIRED_CODE } from '../../src/services/worker/CodexAppServerClient.js';
 import { SessionRoutes } from '../../src/services/worker/http/routes/SessionRoutes.js';
-import { SettingsRoutes } from '../../src/services/worker/http/routes/SettingsRoutes.js';
+import { validateSettings } from '../../src/services/worker/http/routes/settings-validation.js';
 import { SettingsDefaultsManager } from '../../src/shared/SettingsDefaultsManager.js';
 import { ClassifiedProviderError } from '../../src/services/worker/provider-errors.js';
 import { getSelectedProvider, selectProviderForGenerator } from '../../src/services/worker/provider-dispatch.js';
@@ -24,6 +24,9 @@ import {
 import type { ActiveSession } from '../../src/services/worker-types.js';
 import { processAgentResponse } from '../../src/services/worker/agents/ResponseProcessor.js';
 import { ModeManager } from '../../src/services/domain/ModeManager.js';
+import { sessionDbWithoutMedia } from '../fixtures/worker/session-db-without-media.js';
+import { readObserverHealth } from '../../src/shared/observer-health.js';
+import { observerHealthWarning } from '../../src/services/context/ContextBuilder.js';
 
 const config = { apiKey: 'native', model: '', reasoningEffort: null, codexPath: 'codex' };
 
@@ -92,15 +95,16 @@ function harness(startSession: (s: ActiveSession) => Promise<void>) {
   const other = mock(async () => {});
   const finalize = mock(async () => {});
   const scheduleTransportResume = mock(() => {});
+  const discard = mock(() => 1);
   const codex = mock(startSession);
-  const manager = { getSession: () => s, resetProcessingToPending: reset,
+  const manager = { getSession: () => s, resetProcessingToPending: reset, discardBufferedWork: discard,
     getMessageBuffer: () => ({ getPendingCount: () => 1, peekTypes: () => [] }),
     clearTransportResume: mock(() => {}), scheduleTransportResume,
     removeSessionImmediate: mock(() => {}) };
   const routes = new SessionRoutes(manager as any, {} as any, { startSession: other } as any,
     { startSession: other } as any, { startSession: other } as any, {} as any, {} as any,
     { finalizeSession: finalize } as any, { startSession: codex } as any);
-  return { s, routes, codex, other, reset, finalize, scheduleTransportResume };
+  return { s, routes, codex, other, reset, finalize, scheduleTransportResume, discard };
 }
 
 /** A generator that fails the way the real provider does: through its handleSessionError. */
@@ -121,7 +125,7 @@ describe('Codex provider integration', () => {
     const store = mock(() => ({ observationIds: [1], summaryId: null, createdAtEpoch: 1 }));
     const confirm = mock(async () => 1);
     const db = { getSessionStore: () => ({ storeObservations: store,
-      ensureMemorySessionIdRegistered: () => 'codex-test' }),
+      db: sessionDbWithoutMedia(), ensureMemorySessionIdRegistered: () => 'codex-test' }),
       getChromaSync: () => null, getCloudSync: () => null };
     const manager = { getClaimedMessages: () => [], confirmClaimedMessages: confirm };
     const process = (text: string, s = session()) =>
@@ -179,6 +183,23 @@ describe('Codex provider integration', () => {
       expect(getQuotaCooldown('codex')).toBeNull();
     });
   }
+
+  it('drops the Claude pause notice once Codex stores memory after CLAUDE_MEM_PROVIDER was switched to codex (#6372)', async () => {
+    process.env.CLAUDE_MEM_PROVIDER = 'claude';
+    recordQuotaExhausted('claude', 'weekly reserve guard', 'seven_day', undefined, undefined, 'subscription', {
+      kind: 'limit_guard', window: 'seven_day', usagePercent: 93, thresholdPercent: 93,
+    });
+    expect(observerHealthWarning()).toContain('paused saving memories');
+
+    process.env.CLAUDE_MEM_PROVIDER = 'codex';
+    const h = storageHarness();
+    await h.process(observation, { ...session(), currentProvider: 'codex' });
+    expect(h.store).toHaveBeenCalledTimes(1);
+    expect(readObserverHealth()?.quotaCooldown?.notice?.mainProvider).toBe('codex');
+    expect(observerHealthWarning()).toBe('');
+    // Only the notice is restated: the Claude breaker still holds Claude.
+    expect(getQuotaCooldown('claude')).not.toBeNull();
+  });
 
   for (const currentProvider of ['claude', 'gemini', 'openrouter', 'cmem-gateway'] as const) {
     it(`still clears ${currentProvider} cooldown after valid observation storage`, async () => {
@@ -326,14 +347,13 @@ describe('Codex provider integration', () => {
     expect(defaults.CLAUDE_MEM_PROVIDER).toBe('openai-compatible');
     expect(defaults.CLAUDE_MEM_CODEX_MODEL).toBe('');
     expect(defaults.CLAUDE_MEM_CODEX_REASONING_EFFORT).toBe('low');
-    const routes = Object.create(SettingsRoutes.prototype) as any;
-    expect(routes.validateSettings({ CLAUDE_MEM_PROVIDER: 'codex' }).valid).toBe(true);
+    expect(validateSettings({ CLAUDE_MEM_PROVIDER: 'codex' }).valid).toBe(true);
   });
 
   for (const [kind, pause] of [
     ['quota_exhausted', 'quota'], ['auth_invalid', 'auth'], ['rate_limit', 'rate_limit'], ['transient', 'transport'],
   ] as const) {
-    it(`pauses on ${kind}, keeps Codex selected and preserves buffered work`, async () => {
+    it(`pauses on ${kind}, keeps Codex selected and ${kind === 'quota_exhausted' || kind === 'auth_invalid' ? 'discards' : 'preserves'} buffered work`, async () => {
       const h = harness(failingLikeCodex(new ClassifiedProviderError('fixture failure', { kind, cause: null })));
       await h.routes.ensureGeneratorRunning(h.s.sessionDbId, 'test');
       await h.s.generatorPromise;
@@ -341,6 +361,9 @@ describe('Codex provider integration', () => {
       expect(h.other).not.toHaveBeenCalled();
       expect(h.finalize).not.toHaveBeenCalled();
       expect(h.s.pausedReason).toBe(pause);
+      // Quota and auth discard pending inputs; other pauses keep the bounded live buffer.
+      if (pause === 'quota' || pause === 'auth') expect(h.discard).toHaveBeenCalledWith(h.s.sessionDbId);
+      else expect(h.discard).not.toHaveBeenCalled();
       expect(getSelectedProvider()).toBe('codex');
       expect(selectProviderForGenerator().provider).toBe('codex');
       expect(h.s.generatorPromise).toBeNull();
@@ -362,6 +385,9 @@ describe('Codex provider integration', () => {
     recordQuotaExhausted('codex', 'fixture');
     await h.routes.ensureGeneratorRunning(h.s.sessionDbId, 'test');
     expect(h.codex).not.toHaveBeenCalled();
+    // The withheld start skips the work it found rather than holding it for the reset.
+    expect(h.discard).toHaveBeenCalledTimes(1);
+    expect(h.s.pausedReason).toBe('quota');
     recordQuotaExhausted('codex', 'fixture', undefined, Date.now() - QUOTA_EXHAUSTED_RECHECK_COOLDOWN_MS - 1);
     await h.routes.ensureGeneratorRunning(h.s.sessionDbId, 'test');
     await h.s.generatorPromise;
@@ -556,16 +582,6 @@ describe('Codex provider integration', () => {
       expect(classifyCodexError(error).kind).toBe(kind);
     });
   }
-
-  it('classifies a recycle SIGKILL as transient when the stderr tail quotes a stale 401', () => {
-    const staleAuthStderr = 'failed to connect to websocket: IO error: Connection reset by peer (os error 54), url: wss://chatgpt.com/backend-api/codex/responses\n'
-      + '2026-11-02T07:14:11.006948Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: IO error: Connection reset by peer (os error 54)\n'
-      + '2026-11-02T07:14:14.708504Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: authentication failed with 401 unauthorized';
-    const message = `Codex app-server exited with code null signal SIGKILL: ${staleAuthStderr}`;
-    expect(classifyCodexError(new Error(message)).kind).toBe('transient');
-    const withSignal = Object.assign(new Error(message), { exitCode: null, exitSignal: 'SIGKILL' });
-    expect(classifyCodexError(withSignal).kind).toBe('transient');
-  });
 
   it('classifies SIGTERM exit as transient', () => {
     const error = Object.assign(

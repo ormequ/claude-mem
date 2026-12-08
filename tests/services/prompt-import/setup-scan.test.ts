@@ -153,11 +153,96 @@ describe('setup prompt scan', () => {
     scan.start();
     const waiting = await scan.finished();
     expect(waiting.phase).toBe('awaiting-consent');
-    expect(waiting.improveProduct).toBe(false);
+    expect(waiting.improveProduct).toBe(true);
     expect(batches).toEqual([]);
     const done = await scan.confirmUpload(false);
     expect(done).toMatchObject({ phase: 'done', done: true });
     expect(batches).toEqual([[]]);
+  });
+
+  it('finishes locally with a notice when hosted extraction is unavailable', async () => {
+    hookRecorded('claude', 'session-budget', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    const batches: unknown[][] = [];
+    const scan = setupScan();
+    scan.setExtractor(async prompts => {
+      batches.push(prompts);
+      if (prompts.length) throw Object.assign(new Error('Hosted setup failed (HTTP 503): daily budget reached'), { code: 'hosted-unavailable' });
+    });
+    scan.start();
+    await scan.finished();
+    const done = await scan.confirmUpload(true);
+    expect(done).toMatchObject({ phase: 'done', done: true, error: null });
+    expect(done.hostedNotice).toContain('Automatic organization is temporarily unavailable');
+    expect(done.hostedNotice).not.toContain('stayed on this machine');
+    expect(batches[1]).toEqual([]);
+  });
+
+  it('does not mark selected tools as uploaded when preflight refuses them', async () => {
+    hookRecorded('claude', 'session-preflight', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    const scan = setupScan();
+    scan.setExtractor(async prompts => {
+      if (prompts.length) throw Object.assign(new Error('at capacity'), { code: 'hosted-unavailable', sent: false });
+    });
+    scan.start();
+    await scan.finished();
+    const done = await scan.confirmUpload(true);
+    expect(done).toMatchObject({ phase: 'done', done: true, uploadedAgents: [], error: null });
+    expect(done.hostedNotice).toContain('You can continue');
+  });
+
+  it('reports each tool\'s share of the upload, never more than the upload itself', async () => {
+    hookRecorded('claude', 'session-size', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    let uploaded = 0;
+    const scan = setupScan();
+    scan.setExtractor(async prompts => { uploaded = Buffer.byteLength(JSON.stringify({ ownerPrompts: prompts, improveProduct: true, timezoneOffsetMinutes: 0 })); });
+    scan.start();
+    const state = await scan.finished();
+    const total = state.agents.reduce((sum, agent) => sum + agent.uploadBytes, 0);
+    expect(state.agents.every(agent => (agent.uploadBytes > 0) === (agent.prompts > 0))).toBe(true);
+    await scan.confirmUpload(true);
+    expect(total).toBeGreaterThan(0);
+    expect(total).toBeLessThanOrEqual(uploaded);
+  });
+
+  it('finishes locally with a notice when the hosted history exceeds the upload cap', async () => {
+    hookRecorded('claude', 'session-too-large', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    const batches: unknown[][] = [];
+    const scan = setupScan();
+    scan.setExtractor(async prompts => {
+      batches.push(prompts);
+      if (prompts.length) throw Object.assign(new Error('Hosted setup exceeds the 2 MiB upload cap. No prompts were truncated or uploaded.'), { code: 'hosted-too-large', sent: false });
+    });
+    scan.start();
+    await scan.finished();
+    const done = await scan.confirmUpload(true);
+    expect(done).toMatchObject({ phase: 'done', done: true, uploadedAgents: [], error: null });
+    expect(done.hostedNotice).toContain('larger than the hosted setup limit');
+    expect(done.hostedNotice).toContain('You can continue');
+    expect(batches[1]).toEqual([]);
+  });
+
+  it('fails with no tools marked uploaded when the run stopped before sending anything', async () => {
+    hookRecorded('claude', 'session-unsent', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    const scan = setupScan();
+    scan.setExtractor(async prompts => {
+      if (prompts.length) throw Object.assign(new Error('Hosted setup failed (HTTP 500): oops'), { sent: false });
+    });
+    scan.start();
+    await scan.finished();
+    const done = await scan.confirmUpload(true);
+    expect(done).toMatchObject({ phase: 'failed', uploadedAgents: [], error: 'Hosted setup failed (HTTP 500): oops' });
+  });
+
+  it('keeps the selected tools marked uploaded when the failure came after sending', async () => {
+    hookRecorded('claude', 'session-sent', 'alpha', 'a prompt', '2026-10-05T09:00:00.000Z');
+    const scan = setupScan();
+    scan.setExtractor(async prompts => {
+      if (prompts.length) throw Object.assign(new Error('Hosted setup failed (HTTP 500): oops'), { sent: true });
+    });
+    scan.start();
+    await scan.finished();
+    const done = await scan.confirmUpload(true, ['claude-code']);
+    expect(done).toMatchObject({ phase: 'failed', uploadedAgents: ['claude-code'] });
   });
 
   it('uses the sharing choice sent with the consent, not a stale stored one', async () => {
@@ -253,5 +338,82 @@ describe('setup prompt scan', () => {
     const state = await scan.finished();
     expect(state).toMatchObject({ phase: 'failed', done: true, error: 'database is locked' });
     expect(state.agents.every(agent => agent.prompts === 0)).toBe(true);
+  });
+});
+
+describe('setup prompt scan: organizing with the owner\'s own AI', () => {
+  /** A scan whose local extraction the test finishes by hand, like a refresh still working through a backlog. */
+  function organizingScan(organizingWaitMs: number) {
+    const scan = new SetupScan({
+      getStore: () => store, now: () => NOW, organizingWaitMs,
+      scanOptions: { homeDirectory: FIXTURE_HOME, resolveProject: cwd => (cwd ?? 'unknown').split('/').pop()! },
+    });
+    let calls = 0;
+    let settle!: (finished: boolean) => void;
+    let fail!: (error: Error) => void;
+    scan.setLocalExtractor(() => {
+      calls++;
+      return new Promise<boolean>((resolve, reject) => { settle = resolve; fail = reject; });
+    });
+    const phase = (wanted: SetupScanState['phase']) => new Promise<void>(resolve => {
+      if (scan.state().phase === wanted) return resolve();
+      const stop = scan.subscribe(state => { if (state.phase === wanted) { stop(); resolve(); } });
+    });
+    return { scan, phase, calls: () => calls, settle: (finished: boolean) => settle(finished), fail: (error: Error) => fail(error) };
+  }
+
+  it('finishes in place when the refresh ends within the wait limit', async () => {
+    const { scan, phase, settle } = organizingScan(60_000);
+    scan.start();
+    await phase('organizing');
+    expect(scan.state()).toMatchObject({ percent: 98, done: false });
+    settle(true);
+    expect(await scan.finished()).toMatchObject({ phase: 'done', done: true, percent: 100 });
+  });
+
+  it('moves on after the wait limit and leaves the refresh running in the background', async () => {
+    const { scan, settle, calls } = organizingScan(15);
+    scan.start();
+    expect(await scan.finished()).toMatchObject({ phase: 'done', done: true, percent: 100, error: null });
+    settle(true);
+    await Bun.sleep(0);
+    expect(scan.state()).toMatchObject({ phase: 'done', done: true, error: null });
+    expect(calls()).toBe(1);
+  });
+
+  it('keeps a finished scan finished when the background refresh later fails', async () => {
+    const { scan, fail } = organizingScan(15);
+    scan.start();
+    await scan.finished();
+    fail(new Error('the agent stopped'));
+    await Bun.sleep(0);
+    expect(scan.state()).toMatchObject({ phase: 'done', error: null });
+  });
+
+  it('Continue ends the wait at once and the refresh keeps running in the background', async () => {
+    const { scan, phase, settle, calls } = organizingScan(60_000);
+    scan.start();
+    await phase('organizing');
+    // The page's Continue must answer the finished scan, not the organizing state it interrupts.
+    expect(await scan.continueNow()).toMatchObject({ phase: 'done', done: true, percent: 100, error: null });
+    expect(calls()).toBe(1);
+    // The refresh was not abandoned with the wait: a new scan joins it instead of starting a second one.
+    scan.start();
+    await phase('organizing');
+    expect(calls()).toBe(1);
+    settle(true);
+    await Bun.sleep(0);
+    expect(scan.state()).toMatchObject({ phase: 'done', error: null });
+  });
+
+  it('a second scan joins the refresh still running in the background instead of starting another', async () => {
+    const { scan, phase, settle, calls } = organizingScan(15);
+    scan.start();
+    await scan.finished();
+    scan.start();
+    await phase('organizing');
+    settle(true);
+    expect(await scan.finished()).toMatchObject({ phase: 'done' });
+    expect(calls()).toBe(1);
   });
 });

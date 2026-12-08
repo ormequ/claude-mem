@@ -38,10 +38,10 @@ conflict. Merge from the recorded base instead — the upstream commit this tree
 was last merged with:
 
 ```
-fork base: d8bf121a  ("fix(adoption): preserve actual checkout paths before remapping memories", upstream v15.9.0 + 1)
+fork base: 9527efeb2  ("docs(skills): silo onboarding in the community sweep, plus fixes from past runs (#6915)", upstream v17.2.6 + 22)
 git fetch upstream main --no-tags --filter=blob:none
-git merge-tree --write-tree --name-only --merge-base=d8bf121a HEAD upstream/main   # dry run, touches nothing
-git merge-recursive d8bf121a -- HEAD upstream/main   # real 3-way with rename detection; commit it as a single-parent commit
+git merge-tree --write-tree --name-only --merge-base=9527efeb2 HEAD upstream/main   # dry run, touches nothing
+git merge-recursive 9527efeb2 -- HEAD upstream/main   # real 3-way with rename detection; commit it as a single-parent commit
 ```
 
 **Update the recorded base to the new upstream tip every time upstream is
@@ -108,11 +108,15 @@ the worker.
 `marketplace.json` + `plugin.json`, `plugin/.claude-plugin/plugin.json`, both
 `.codex-plugin/plugin.json` files, and the two `.cursor-plugin/plugin.json`
 manifests (`claude-mem-cursor`, `claude-mem-grok-bot`) that
-`tests/infrastructure/version-consistency.test.ts` checks. Other harness manifests
-(openclaw, dsh, `.grok-plugin`) keep upstream's version. Upstream's own
+`tests/infrastructure/version-consistency.test.ts` checks. The other harness
+manifests (openclaw, dsh, `.grok-plugin`, `.qoder-plugin`, `.devin-plugin`,
+`plugin/server-runtime/package.json`) carry the fork version too —
+`scripts/sync-plugin-manifests.js` stamps them; Devin provisioning strips the
+`+fork…` build metadata before validating. Upstream's own
 marketplace name appears in new upstream code on every merge
 (`claude-mem@thedotmack`, `cache/thedotmack`): grep for it and rename where it
-addresses this install — `prune-cache.ts` keyed its protected version off it,
+addresses this install (since v17: `src/shared/claude-code-plugin-paths.ts`,
+`src/shared/skill-selection.ts`, the auto-update gate keys) — `prune-cache.ts` keyed its protected version off it,
 which would have pruned the pinned fork dir. Since v13.41 the Claude Code hooks are exec-form
 (`claude-mem …`, the `~/.local/bin` launcher that SessionStart self-heals);
 `src/launcher/claude-mem-launcher.ts` falls back to the `ormequ` cache/marketplace dirs and

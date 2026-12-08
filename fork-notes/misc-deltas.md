@@ -118,9 +118,9 @@ Small, self-contained changes that do not need a section of their own.
   were removed. The English-query rule now sits on `search`, `timeline`, `dumb_search` and the skill.
 - **`CLAUDE_MEM_MODEL` defaults to upstream's `haiku` alias**, which tracks the newest Haiku, so
   the fork's `claude-haiku-5-5` pin was dropped.
-- **`CLAUDE_MEM_WORK_VIEW_AUTO_REFRESH` defaults to `false`** (upstream `true`): a My Work refresh
-  runs the user's logged-in agent CLI on their own subscription, the spend the provider default
-  exists to avoid.
+- **`CLAUDE_MEM_WORK_VIEW_AUTO_REFRESH` is no longer overridden** (upstream default `true`): it is turned off per machine in `~/.claude-mem/settings.json`, so a fresh install on another machine refreshes by default.
+- **`CLAUDE_MEM_AUTO_UPDATE` defaults to `false`** (upstream `true`, adopted at v17.2): the updater installs thedotmack's promoted npm release (`claude-mem@thedotmack`) and would replace the fork with plain upstream. Guard: `tests/shared/file-read-gate-default.test.ts` Its gate keys were renamed to `ormequ` so it agrees with the installer, but the release feed and npm package are still upstream's: turning it on would install plain upstream over the fork registration.
+- **No TeamBrain discovery line and no Cloud Sync trial offer**: `TEAMBRAIN_DISCOVERY_ENABLED = false` (`src/shared/teambrain.ts`) hides the SessionStart banner line; the viewer timeline's `TimelineGift` (30 free days of Cloud Sync) is gated by `PRO_TRIAL_PROMO_ENABLED` in `src/ui/viewer/App.tsx`.
 - **The installer's browser funnel is gated by `CMEM_ACCOUNT_LOGIN_ENABLED`**, because it is the
   cmem.ai trial and Stripe hand-off. Upstream moved the login into `terminalAccountAndProvider`,
   which carries the same gate.

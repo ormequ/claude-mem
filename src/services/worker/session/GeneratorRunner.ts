@@ -5,17 +5,18 @@ import type { SessionManager } from '../SessionManager.js';
 import type { ClaudeProvider } from '../ClaudeProvider.js';
 import type { GeminiProvider } from '../GeminiProvider.js';
 import type { OpenRouterProvider } from '../OpenRouterProvider.js';
-import type { OpenAICompatProvider } from '../OpenAICompatProvider.js';
+import { getLastSessionHostCwd, type OpenAICompatProvider } from '../OpenAICompatProvider.js';
 import type { CodexProvider } from '../CodexProvider.js';
 import type { SessionCompletionHandler } from './SessionCompletionHandler.js';
 import {
   recordCmemFallbackIfEligible,
+  regularProviderAfterCmemCap,
   releaseCmemGatewayProbe,
   routeAroundUnservableProvider,
   type SelectableProvider,
 } from '../provider-dispatch.js';
 import { handleGeneratorExit } from './GeneratorExitHandler.js';
-import { normalizeAbortReason, PROVIDER_SWITCH_BOUNDARY_ABORT_REASON } from './abort-reason.js';
+import { normalizeAbortReason, OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON, PROVIDER_SWITCH_BOUNDARY_ABORT_REASON } from './abort-reason.js';
 import {
   MAX_CONSECUTIVE_STALL_RESUMES,
   RESPONSE_STALL_RESUME_DELAY_MS,
@@ -25,7 +26,7 @@ import {
 } from './response-pacer.js';
 import { telemetryBuffer } from '../../telemetry/buffer.js';
 import { observerUsageLogFields } from '../observer-usage.js';
-import { AMBIGUOUS_QUOTA_MESSAGE, recordObserverFailure } from '../../../shared/observer-health.js';
+import { AMBIGUOUS_QUOTA_MESSAGE, CLAUDE_LOGIN_UNREADABLE_CODE, recordObserverFailure, type ObserverQuotaReason } from '../../../shared/observer-health.js';
 import { explainQuotaAbort, globalRateLimitStore } from '../RateLimitStore.js';
 import {
   CODEX_CLI_SETUP_REMEDIATION,
@@ -38,9 +39,20 @@ import {
   recordAuthCooldown,
   recordQuotaExhausted,
   type ClaudeCredential,
+  type ProviderScopeContext,
   QUOTA_EXHAUSTED_RECHECK_COOLDOWN_MS,
 } from '../../../shared/quota-cooldown.js';
+
+function scopeContextOf(session: ActiveSession): ProviderScopeContext {
+  const hostCwd = getLastSessionHostCwd(session);
+  return {
+    ...(session.observerModel ? { sessionModel: session.observerModel } : {}),
+    ...(session.observerProvider ? { sessionProvider: session.observerProvider } : {}),
+    ...(hostCwd ? { hostCwd } : {}),
+  };
+}
 import {
+  CmemAllowanceExhaustedError,
   CODEX_COOLDOWN_REFUSAL_CODE,
   DEADLINE_EXCEEDED_CODE,
   isClassified,
@@ -104,6 +116,9 @@ function recordDeadlineExpiry(
 /** Quota prose: the observer's own reply said its allowance is spent. */
 export const OBSERVER_TEXT_QUOTA_MESSAGE = 'The observer replied that its usage allowance is exhausted';
 
+/** Rate-limit reply text (#5428): the provider throttled the observer's request. */
+export const OBSERVER_TEXT_RATE_LIMIT_MESSAGE = 'The observer replied that the provider rate limited the request (429)';
+
 /**
  * The pause to book for a quota exit.
  * - 'quota:observer_text': the provider's own refusal, written as the reply
@@ -117,7 +132,7 @@ export function quotaPauseForExit(
   provider: string,
   reason: string | null | undefined,
   profile?: string,
-): { kind: 'quota_guard' | 'quota_exhausted'; message: string } {
+): { kind: 'quota_guard' | 'quota_exhausted'; message: string; reason?: ObserverQuotaReason } {
   if (reason === 'quota:observer_text') {
     return { kind: 'quota_exhausted', message: OBSERVER_TEXT_QUOTA_MESSAGE };
   }
@@ -126,8 +141,8 @@ export function quotaPauseForExit(
     const explained = explainQuotaAbort(reason, globalRateLimitStore, Date.now(), profile);
     if (explained?.kind === kind) return explained;
     return kind === 'quota_guard'
-      ? { kind, message: 'Memory capture paused by the Claude usage reserve guard.' }
-      : { kind, message: 'Claude rejected the request because a usage allowance is exhausted.' };
+      ? { kind, message: 'Memory capture paused by the Claude usage reserve guard.', reason: { kind: 'unknown' } }
+      : { kind, message: 'Claude rejected the request because a usage allowance is exhausted.', reason: { kind: 'used_up', window: (reason ?? '').split(':')[1] } };
   }
   return { kind: 'quota_exhausted', message: AMBIGUOUS_QUOTA_MESSAGE };
 }
@@ -155,6 +170,8 @@ export async function startGeneratorWithProvider(
     clearTimeout(session.scheduledResumeTimer);
     session.scheduledResumeTimer = undefined;
   }
+  // A running generator is not an abandoned stall, whatever its counter says.
+  session.stallResumesExhaustedAt = undefined;
   // The last pause no longer describes this session; if this run pauses
   // too, its exit records a fresh reason. Without this, one auth pause would
   // keep the session out of every automatic sweep for good.
@@ -277,9 +294,8 @@ export async function startGeneratorWithProvider(
         return;
       }
 
-      // No retry here: a paused run keeps its buffered work for the next
-      // generator, and a failed one leaves the transcript as the recovery
-      // path. The next observation ingest starts a fresh generator via
+      // No retry here: a quota or auth pause discards its buffered work, and
+      // a failed run leaves the transcript as the only record. The next observation ingest starts a fresh generator via
       // ensureGeneratorRunning.
       failureBooked = true;
 
@@ -289,15 +305,25 @@ export async function startGeneratorWithProvider(
       // ledger nor given a breaker (a 30-min breaker over the marker's 15-min
       // window would leave memory on neither), and the finally resumes it.
       if (provider === 'openrouter' && recordCmemFallbackIfEligible(error, gatewayProbeClaimId)) {
-        // Moving the buffered work to the Anthropic plan is itself an
-        // unattended retry, so it draws on the gateway's unattended budget —
-        // a fallback only ever happens with memory on the gateway.
-        if (planUnattendedGatewayResume(session, 'cmem-fallback', true).resume) {
+        // A real HTTP 402 allowance refusal performed no inference. Hand the
+        // still-live batch to the configured provider once, with its original
+        // age and paid-send budget. Never hand off an ambiguous prior send,
+        // an authentication failure, or a failed probe.
+        const budget = session.paidSendBudget;
+        const unspent = budget ? budget.spentPaidSends === 0 : !session.consecutiveUnattendedGatewayResumes;
+        if (classified instanceof CmemAllowanceExhaustedError && unspent
+          && normalizeAbortReason(session.abortReason) === 'quota'
+          && regularProviderAfterCmemCap(session.platformSource, session.observerModel) !== null
+          && planUnattendedGatewayResume(session, 'cmem-cap-fallback', true).resume) {
+          session.abortReason = 'provider_switch:cmem_cap';
+          scheduledResume = { afterMs: 0, source: 'cmem-cap-fallback' };
+        } else if (gatewayProbeClaimId !== null && !['auth', 'quota'].includes(normalizeAbortReason(session.abortReason))
+          && planUnattendedGatewayResume(session, 'cmem-fallback', true).resume) {
           scheduledResume = { afterMs: 0, source: 'cmem-fallback' };
         }
         // The gateway's words and request id, which its copy asks users to
         // quote to support.
-        logger.warn('SESSION', 'cmem gateway is not serving this account; memory runs on the Anthropic plan provider', {
+        logger.warn('SESSION', 'cmem gateway is not serving this account; local provider routing will check availability', {
           sessionId: session.sessionDbId,
           ...(classified ? { kind: classified.kind } : {}),
           ...(classified?.code ? { code: classified.code } : {}),
@@ -331,7 +357,13 @@ export async function startGeneratorWithProvider(
         // default the Anthropic plan) can take the work, hold this provider
         // briefly and move the buffered work there now, rather than waiting
         // for the next captured event to hit the same outage.
-        const fallback = routeAroundUnservableProvider(provider, classified.message, 'unavailable', session.observerProfile);
+        const fallback = routeAroundUnservableProvider(
+          provider,
+          classified.message,
+          'unavailable',
+          session.observerProfile,
+          scopeContextOf(session),
+        );
         if (fallback !== null) {
           logger.warn('SESSION', 'Provider unavailable after its retries; buffered work moves to the fallback', {
             ...pauseContext,
@@ -426,13 +458,39 @@ export async function startGeneratorWithProvider(
         // SessionStart banner must not call a 95% reserve pause a spent
         // allowance, nor a provider's own refusal a precaution.
         const pause = quotaPauseForExit(provider, reason, session.observerProfile);
-        recordQuotaExhausted(provider, pause.message, reason?.split(':')[1], undefined, session.observerProfile, primaryCredentialOf(session, provider));
+        const quotaReason = pause.reason ?? (pause.kind === 'quota_exhausted' && pause.message !== AMBIGUOUS_QUOTA_MESSAGE
+          ? providerQuotaRefusalReason(provider, session)
+          : { kind: 'unknown' as const });
+        recordQuotaExhausted(
+          provider,
+          pause.message,
+          reason?.split(':')[1],
+          undefined,
+          session.observerProfile,
+          primaryCredentialOf(session, provider),
+          quotaReason,
+          scopeContextOf(session),
+        );
         // Quota returned as assistant prose never throws, so it never reaches
         // the .catch above and never armed the health ledger. Without this the
         // session-start warning is structurally blind to an entire outage
         // class: the allowance is spent, no observation will ever store, and
         // the user is told nothing.
         recordObserverFailure(provider, pause);
+      }
+      // A 429 the CLI wrote as the reply (#5428) aborts without throwing too,
+      // so it is booked here as the throttle it is, the way bookClassifiedFailure
+      // books a thrown rate_limit that named no Retry-After: move the work to
+      // the fallback when one can serve, otherwise hold the provider for the
+      // short 'rate_limit' window, never the half-hour quota cooldown.
+      if (reason === OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON && !failureBooked) {
+        const scopeContext = scopeContextOf(session);
+        if (routeAroundUnservableProvider(provider, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', session.observerProfile, scopeContext) !== null) {
+          scheduledResume = { afterMs: 0, source: 'provider-fallback' };
+        } else {
+          recordQuotaExhausted(provider, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', undefined, session.observerProfile, undefined, undefined, scopeContext);
+        }
+        recordObserverFailure(provider, { message: OBSERVER_TEXT_RATE_LIMIT_MESSAGE, kind: 'rate_limit' });
       }
       // A signed-out Claude observer answers with the CLI's own prose ("Not
       // logged in · Please run /login"). ResponseProcessor resets the batch to
@@ -448,8 +506,17 @@ export async function startGeneratorWithProvider(
       // waiting out the failure threshold and then offering a restart. The same
       // prose appears when the worker cannot read a credential that exists
       // (#5250), so the notice names that as the next check after /login.
+      // When the spawn already knew it had found no usable login (#6319),
+      // the notice says that, with the item it read, instead: /login cannot
+      // help a user whose terminal is already signed in to another profile.
+      const unreadableLoginReason = session.unusableClaudeLoginReason ?? null;
       if (reason === 'auth:observer_text' && provider === 'claude' && !failureBooked) {
-        recordObserverFailure(provider, {
+        recordObserverFailure(provider, unreadableLoginReason ? {
+          message: `claude-mem could not read your Claude Code login: ${unreadableLoginReason}`,
+          kind: 'auth_invalid',
+          code: CLAUDE_LOGIN_UNREADABLE_CODE,
+          action: 'If `claude auth status` says you are logged out, run /login. If it says you are logged in, your terminal uses another credential profile (CLAUDE_CONFIG_DIR / CLAUDE_SECURESTORAGE_CONFIG_DIR): run `claude setup-token` and put the token in ~/.claude-mem/.env as CLAUDE_CODE_OAUTH_TOKEN',
+        } : {
           message: 'Claude Code could not authenticate the observer',
           kind: 'auth_invalid',
           action: 'Run /login in Claude Code (or `claude auth login` in a terminal) to refresh the observer credentials. If you are already signed in, check the worker log for OAUTH credential-store lookup errors',
@@ -513,15 +580,6 @@ export async function startGeneratorWithProvider(
         resumeGenerator: resumeSource => resumeGeneratorLater(session, 0, resumeSource, ensureGeneratorRunning),
       });
 
-      // A refused stand-in is not the user's provider failing: the fallback's
-      // credential was refused (and is now held), but the primary it stood in
-      // for can take the work back once it recovers. Left as an auth pause the
-      // periodic sweep would skip the session for good, so mark it resumable;
-      // the sweep paces itself on the primary's breaker.
-      if ((session.fallbackFrom != null || session.claudeAuthOverride != null) && session.pausedReason === 'auth') {
-        session.pausedReason = 'provider_switch';
-      }
-
       // Paused work that nothing else is guaranteed to pick up resumes on its
       // own — without it, a session's last event (a summarize) stays in RAM:
       //  - a cmem fallback (or a failed gateway re-probe) moves to the
@@ -529,8 +587,8 @@ export async function startGeneratorWithProvider(
       //  - a rate limit that named a Retry-After resumes after it, a bounded
       //    number of times in a row (the catch decided which);
       //  - a recycle reset its batch to pending and dropped the conversation.
-      // Other quota and auth pauses deliberately do NOT resume — those wait
-      // on the user. A zero delay still defers a tick: `session.generatorPromise`
+      // Quota and auth exits have already discarded their buffered work
+      // (handleGeneratorExit), so nothing of theirs resumes. A zero delay still defers a tick: `session.generatorPromise`
       // is assigned after this chain is built, so resuming inline could be
       // overwritten by that assignment and leave a settled promise blocking
       // every later start.
@@ -572,11 +630,30 @@ export async function startGeneratorWithProvider(
       if (reason === 'transport:response_stall' && !nothingLeftAfterParking) {
         const { resume, attempts } = planResponseStallResume(session);
         if (!resume) {
-          logger.error('SESSION', `Observer went unanswered ${attempts} times in a row — not resuming until the next captured event`, {
-            sessionId: session.sessionDbId,
-            consecutiveStalls: attempts,
-            maxResumes: MAX_CONSECUTIVE_STALL_RESUMES,
-          });
+          // The bounded resumes are spent. Holding the buffer for "the next
+          // captured event" stranded it until a worker restart whenever the
+          // content session had already ended (#5405), and a later timer or
+          // event replaying it would be the stale-backlog spend the observer
+          // lifecycle forbids. Discard it now and say how much went; the next
+          // captured event still starts fresh work. A newer generator that a
+          // captured event started while this exit was handled owns the
+          // buffer, so it is left alone.
+          const newerGeneratorRunning = session.generatorPromise != null && session.generatorPromise !== generatorPromise;
+          if (!newerGeneratorRunning) {
+            session.stallResumesExhaustedAt = Date.now();
+            const buffer = sessionManager.getMessageBuffer();
+            const pendingCount = buffer.getPendingCount(session.sessionDbId);
+            const parkedCount = buffer.getParkedMessages(session.sessionDbId).length;
+            const discarded = sessionManager.discardBufferedWork(session.sessionDbId);
+            logger.warn('SESSION', `Observer went unanswered ${attempts} times in a row — discarding its buffered work instead of resuming`, {
+              sessionId: session.sessionDbId,
+              consecutiveStalls: attempts,
+              maxResumes: MAX_CONSECUTIVE_STALL_RESUMES,
+              pendingCount,
+              parkedCount,
+              discarded,
+            });
+          }
         } else {
           // The delayed retry may hit a quota cooldown and return without
           // starting a generator. Keep this pause eligible for the periodic
@@ -609,6 +686,13 @@ function primaryCredentialOf(session: ActiveSession, provider: SelectableProvide
   return provider === 'claude' && !session.claudeAuthOverride ? session.observerAuth : undefined;
 }
 
+function providerQuotaRefusalReason(provider: SelectableProvider, session: ActiveSession): ObserverQuotaReason {
+  if (provider !== 'claude') return { kind: 'out_of_quota' };
+  const credential = session.claudeAuthOverride ?? session.observerAuth;
+  if (credential === 'api-key') return { kind: 'api_key_limit' };
+  return { kind: credential === 'subscription' ? 'used_up' : 'unknown' };
+}
+
 /**
  * Book a classified provider failure once, with the provider's own detail
  * (code, message, action, link, request id), so the session-start warning
@@ -622,16 +706,26 @@ function bookClassifiedFailure(
   error: ClassifiedProviderError,
 ): { afterMs: number; source: string } | null {
   let resume: { afterMs: number; source: string } | null = null;
+  const scopeContext = scopeContextOf(session);
   switch (error.kind) {
     case 'quota_exhausted':
       // A spent allowance: withhold requests for a cooldown, then let one
       // through to re-probe, instead of one doomed request per event (#3634).
-      recordQuotaExhausted(provider, error.message, undefined, undefined, session.observerProfile, primaryCredentialOf(session, provider));
+      recordQuotaExhausted(
+        provider,
+        error.message,
+        undefined,
+        undefined,
+        session.observerProfile,
+        primaryCredentialOf(session, provider),
+        providerQuotaRefusalReason(provider, session),
+        scopeContext,
+      );
       break;
     case 'auth_invalid':
       // A refused credential fails every request until the user acts; the
       // cooldown stops one wasted request per captured event.
-      recordAuthCooldown(provider, error.message, session.observerProfile);
+      recordAuthCooldown(provider, error.message, session.observerProfile, scopeContext);
       break;
     case 'rate_limit': {
       // Never a spent allowance: a limit that names a day or longer is
@@ -650,7 +744,7 @@ function bookClassifiedFailure(
       // the limit already outlasted the provider's in-place retries: hold the
       // provider for the throttle cooldown and move the work there now, rather
       // than resuming into the same refusal.
-      if (routeAroundUnservableProvider(provider, error.message, 'rate_limit', session.observerProfile) !== null) {
+      if (routeAroundUnservableProvider(provider, error.message, 'rate_limit', session.observerProfile, scopeContext) !== null) {
         resume = { afterMs: 0, source: 'provider-fallback' };
         break;
       }
@@ -662,7 +756,7 @@ function bookClassifiedFailure(
           source: 'rate-limit',
         };
       } else {
-        recordQuotaExhausted(provider, error.message, 'rate_limit', undefined, session.observerProfile);
+        recordQuotaExhausted(provider, error.message, 'rate_limit', undefined, session.observerProfile, undefined, { kind: 'busy' }, scopeContext);
       }
       break;
     }

@@ -12,6 +12,7 @@ import { parseAgentXml } from '../../src/sdk/parser.js';
 // real `code` mode is a superset of the types these tests exercise
 // (bugfix / discovery / refactor), so the assertions below are unchanged.
 ModeManager.getInstance().loadMode('code');
+let previousMode: unknown;
 
 function expectObservation(raw: string) {
   const result = parseAgentXml(raw);
@@ -22,6 +23,7 @@ function expectObservation(raw: string) {
 
 beforeEach(() => {
   const modeManager = ModeManager.getInstance() as unknown as { activeMode: unknown };
+  previousMode = modeManager.activeMode;
   modeManager.activeMode = {
     observation_types: [{ id: 'bugfix' }, { id: 'discovery' }, { id: 'refactor' }],
     observation_concepts: [],
@@ -30,10 +32,16 @@ beforeEach(() => {
 
 afterEach(() => {
   const modeManager = ModeManager.getInstance() as unknown as { activeMode: unknown };
-  modeManager.activeMode = null;
+  modeManager.activeMode = previousMode;
 });
 
 describe('parseAgentXml — observations', () => {
+  it('reads a single-quoted skip reason with XML attribute whitespace', () => {
+    const result = parseAgentXml("<skip_summary reason = 'No change &amp; no new result' />");
+    if (!result.valid) throw new Error('Expected a valid skip sentinel');
+    expect(result.summary?.skip_reason).toBe('No change & no new result');
+  });
+
   it('treats a whitespace-padded standalone <skip_summary/> as a valid no-op with no observations', () => {
     const result = parseAgentXml('\n  <skip_summary reason="agent bookkeeping"/>  \n');
 
@@ -53,6 +61,24 @@ describe('parseAgentXml — observations', () => {
       expect(result.observations).toEqual([]);
       expect(result.summary?.skipped).toBe(true);
     }
+  });
+
+  it('preserves an observation that documents a skip sentinel inside its narrative', () => {
+    const narrative = '<![CDATA[The observer returned <skip_summary reason="no change"/> for bookkeeping.]]>';
+    const result = expectObservation(`<observation><type>discovery</type><title>Skip behavior</title><narrative>${narrative}</narrative></observation>`);
+    expect(result).toHaveLength(1);
+    expect(result[0].title).toBe('Skip behavior');
+    expect(result[0].narrative).toBe(narrative);
+  });
+
+  it('preserves a summary that discusses the skip sentinel in a field', () => {
+    const learned = '<![CDATA[<skip_summary/> means no substantive summary was requested.]]>';
+    const result = parseAgentXml(`<summary><request>Document the parser</request><learned>${learned}</learned></summary>`);
+    expect(result.valid).toBe(true);
+    if (!result.valid) throw new Error('Expected a complete summary');
+    expect(result.summary?.skipped).toBeUndefined();
+    expect(result.summary?.request).toBe('Document the parser');
+    expect(result.summary?.learned).toBe(learned);
   });
 
   it('returns a populated observation when title is present', () => {
@@ -374,11 +400,6 @@ Oops, let me restate the output cleanly.
     expect(result[0].type).toBe('bugfix');
   });
 
-  it('returns a fail-fast result when no observation/summary blocks are present', () => {
-    const result = parseAgentXml('Some text without any observations.');
-    expect(result.valid).toBe(false);
-  });
-
   it('parses files_read and files_modified arrays correctly', () => {
     const xml = `<observation>
       <type>bugfix</type>
@@ -396,20 +417,6 @@ Oops, let me restate the output cleanly.
 });
 
 describe('parseAgentXml — fence tolerance (#2233 Part A)', () => {
-  it('parses plain XML input correctly (no fence)', () => {
-    const xml = `<observation>
-      <type>discovery</type>
-      <title>Plain XML input</title>
-      <narrative>No fence wrapper present.</narrative>
-    </observation>`;
-
-    const result = parseAgentXml(xml);
-    expect(result.valid).toBe(true);
-    if (!result.valid) return;
-    expect(result.observations).toHaveLength(1);
-    expect(result.observations[0].title).toBe('Plain XML input');
-  });
-
   it('parses fenced XML with language tag (```xml ... ```)', () => {
     const xml = '```xml\n<observation>\n  <type>discovery</type>\n  <title>Fenced with lang</title>\n  <narrative>Wrapped in xml-tagged code fence.</narrative>\n</observation>\n```';
 

@@ -14,8 +14,15 @@ export enum LogLevel {
   SILENT = 4
 }
 
+export function parseLogLevel(value: unknown): LogLevel {
+  const name = (value || 'INFO').toString().toUpperCase();
+  const level = LogLevel[name as keyof typeof LogLevel];
+  return typeof level === 'number' ? level : LogLevel.INFO;
+}
+
 export type Component =
   | 'AGENTS_MD'
+  | 'AUTO_UPDATE'
   | 'AWARENESS'
   | 'BACKUP'
   | 'BRANCH'
@@ -33,6 +40,7 @@ export type Component =
   | 'ENV'
   | 'FOLDER_INDEX'
   | 'GIT'
+  | 'GROK_BUILD'
   | 'GROK_INDEX'
   | 'HOOK'
   | 'HTTP'
@@ -85,7 +93,7 @@ let errorSink: ErrorSink | null = null;
 /**
  * Escape raw line breaks in a value that goes into one log record.
  *
- * A log record is one physical line: the viewer (LogsModal.parseLogLine) starts
+ * A log record is one physical line: the viewer (logs-display.ts parseLogText) starts
  * a new entry at every `[timestamp] [LEVEL] [COMPONENT]` prefix, and
  * `readLastLines` counts lines, not records. Tool input is model-controlled text
  * (a `Bash` command, a file path, a URL), so a `\n` inside it used to split the
@@ -215,8 +223,7 @@ class Logger {
         const settingsPath = paths.settings();
         if (existsSync(settingsPath)) {
           const settings = settingsTarget(readJsonFileWithBom<Record<string, unknown>>(settingsPath));
-          const envLevel = (settings.CLAUDE_MEM_LOG_LEVEL || 'INFO').toString().toUpperCase();
-          this.level = LogLevel[envLevel as keyof typeof LogLevel] ?? LogLevel.INFO;
+          this.level = parseLogLevel(settings.CLAUDE_MEM_LOG_LEVEL);
         } else {
           this.level = LogLevel.INFO;
         }

@@ -166,6 +166,7 @@ describe('project merge (plan-20)', () => {
     new SessionStore(dbPath).close();
     await expect(mergeProjectInto({ from: 'work', into: 'work', dataDirectory })).rejects.toThrow('both "work"');
   });
+
   // FORK: the merge carries the fork's two adoption side-channels — the
   // sdk_sessions pointer (prompts resolve their project through their session)
   // and the ChromaMergeDrain queue flag.
@@ -239,5 +240,12 @@ describe('project merge (plan-20)', () => {
     verify.close();
     expect(drained.patched).toBe(1);
     expect(patched).toEqual([{ ids: [obsId], project: 'work' }]);
+  });
+
+  it('still refuses whitespace-only project keys', async () => {
+    const { dataDirectory, dbPath } = freshDatabase();
+    new SessionStore(dbPath).close();
+    await expect(mergeProjectInto({ from: ' \t\n', into: 'work', dataDirectory })).rejects.toThrow('needs both');
+    await expect(mergeProjectInto({ from: 'work', into: ' \t\n', dataDirectory })).rejects.toThrow('needs both');
   });
 });

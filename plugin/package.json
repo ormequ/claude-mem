@@ -1,20 +1,23 @@
 {
   "name": "claude-mem-plugin",
-  "version": "15.9.0+fork.worker.20261105.1",
+  "version": "17.2.6+fork.worker.20261208.1",
   "private": true,
   "description": "Runtime dependencies for claude-mem bundled hooks",
   "type": "module",
   "dependencies": {
     "sharp": "0.35.5",
-    "zod": "^4.4.3",
-    "shell-quote": "1.9.0"
+    "zod": "^4.6.6",
+    "better-auth": "^1.6.16",
+    "@better-auth/api-key": "^1.6.16",
+    "shell-quote": "1.11.0"
   },
-  "optionalDependencies": {
-    "@huggingface/transformers": "^4.2.0"
-  },
+  "workspaces": [
+    "server-runtime"
+  ],
   "overrides": {
     "onnxruntime-node": "1.23.2",
-    "onnxruntime-web": "npm:onnxruntime-common@1.23.2"
+    "onnxruntime-web": "npm:onnxruntime-common@1.23.2",
+    "adm-zip": "^0.6.1"
   },
   "allowScripts": {
     "tree-sitter-cli": true,
@@ -42,12 +45,13 @@
     "@tree-sitter-grammars/tree-sitter-yaml": true,
     "@tree-sitter-grammars/tree-sitter-markdown": true,
     "@derekstride/tree-sitter-sql": true,
+    "tree-sitter-delphi": true,
     "esbuild": true,
     "@biomejs/biome": true,
     "better-sqlite3": true
   },
   "engines": {
     "node": ">=20.12.0",
-    "bun": ">=1.1.31"
+    "bun": ">=1.2.16"
   }
 }

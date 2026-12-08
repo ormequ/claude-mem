@@ -88,6 +88,7 @@ describe('SearchOrchestrator cross-harness search (platform_source ignored on re
       { $and: [{ doc_type: 'observation' }, { $or: [{ project: 'orchestrator-project' }, { merged_into_project: 'orchestrator-project' }] }] },
       expect.any(Object),
       expect.any(Function),
+      expect.any(Number),
     );
     const ftsOptions = (searchObservations.mock.calls[0] as any[] | undefined)?.[1] ?? {};
     expect(ftsOptions.platformSource).toBeUndefined();
@@ -95,44 +96,12 @@ describe('SearchOrchestrator cross-harness search (platform_source ignored on re
     expect(result.results.observations).toEqual([observation]);
   });
 
-  it('falls back to SQLiteStrategy when unscoped Chroma search returns no rows', async () => {
-    const queryChroma = mock(() => Promise.resolve({ ids: [], distances: [], metadatas: [] }));
-    const searchObservations = mock(() => [observation]);
-    const orchestrator = new SearchOrchestrator(
-      {
-        searchObservations,
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      {
-        getObservationsByIds: mock(() => []),
-        getSessionSummariesByIds: mock(() => []),
-        getUserPromptsByIds: mock(() => []),
-        getProjectReadKeys: (projects: string[]) => projects,
-      } as any,
-      { queryChroma } as any,
-    );
-
-    const result = await orchestrator.search({
-      query: 'legacy docs',
-      searchType: 'observations',
-      project: 'orchestrator-project',
-      limit: 5,
-    });
-
-    expect(searchObservations).toHaveBeenCalledWith('legacy docs', expect.objectContaining({
-      project: 'orchestrator-project',
-    }));
-    expect(result.usedChroma).toBe(false);
-    expect(result.strategy).toBe('sqlite');
-    expect(result.results.observations).toEqual([observation]);
-  });
-
   it('keeps non-empty Chroma matches final', async () => {
+    const recentObservation = { ...observation, created_at_epoch: Date.now() };
     const queryChroma = mock(() => Promise.resolve({
       ids: [21],
       distances: [0.1],
-      metadatas: [{ sqlite_id: 21, doc_type: 'observation', created_at_epoch: Date.now() }],
+      metadatas: [{ sqlite_id: 21, doc_type: 'observation', created_at_epoch: recentObservation.created_at_epoch }],
     }));
     const searchObservations = mock(() => [observation]);
     const orchestrator = new SearchOrchestrator(
@@ -142,7 +111,7 @@ describe('SearchOrchestrator cross-harness search (platform_source ignored on re
         searchUserPrompts: mock(() => []),
       } as any,
       {
-        getObservationsByIds: mock(() => [observation]),
+        getObservationsByIds: mock(() => [recentObservation]),
         getSessionSummariesByIds: mock(() => []),
         getUserPromptsByIds: mock(() => []),
         getProjectReadKeys: (projects: string[]) => projects,
@@ -160,7 +129,7 @@ describe('SearchOrchestrator cross-harness search (platform_source ignored on re
     expect(searchObservations).not.toHaveBeenCalled();
     expect(result.usedChroma).toBe(true);
     expect(result.strategy).toBe('chroma');
-    expect(result.results.observations).toEqual([observation]);
+    expect(result.results.observations).toEqual([recentObservation]);
   });
 });
 
@@ -201,33 +170,6 @@ describe('SearchOrchestrator chromaSync=null fallback (#4284)', () => {
     expect(result.usedChroma).toBe(false);
     expect(result.strategy).toBe('sqlite');
     expect(result.results.observations).toEqual([observation]);
-    expect(result.results.sessions).toEqual([]);
-    expect(result.results.prompts).toEqual([]);
-  });
-
-  it('returns strategy=sqlite empty result (not the confident-empty bug) when SQLite has no matches', async () => {
-    const searchObservations = mock(() => []);
-    const orchestrator = new SearchOrchestrator(
-      {
-        searchObservations,
-        searchSessions: mock(() => []),
-        searchUserPrompts: mock(() => []),
-      } as any,
-      { getProjectReadKeys: (projects: string[]) => projects } as any,
-      null,
-    );
-
-    const result = await orchestrator.search({
-      query: 'anything-not-in-the-database',
-      searchType: 'observations',
-      project: 'orchestrator-project',
-      limit: 5,
-    });
-
-    expect(searchObservations).toHaveBeenCalledTimes(1);
-    expect(result.usedChroma).toBe(false);
-    expect(result.strategy).toBe('sqlite');
-    expect(result.results.observations).toEqual([]);
     expect(result.results.sessions).toEqual([]);
     expect(result.results.prompts).toEqual([]);
   });
@@ -321,28 +263,6 @@ describe('SearchOrchestrator per-category SQLite supplement', () => {
     expect(result.results.prompts).toEqual([userPrompt]);
   });
 
-  it('keeps pure Chroma result untouched when every requested category has matches', async () => {
-    const queryChroma = mock(() => Promise.resolve({
-      ids: [7],
-      distances: [0.1],
-      metadatas: [{ sqlite_id: 7, doc_type: 'user_prompt', created_at_epoch: Date.now() }],
-    }));
-    const searchUserPrompts = mock(() => []);
-    const getUserPromptsByIds = mock(() => [userPrompt]);
-    const orchestrator = buildOrchestrator({ queryChroma, searchUserPrompts, getUserPromptsByIds });
-
-    const result = await orchestrator.search({
-      query: 'テスト',
-      searchType: 'prompts',
-      limit: 5,
-    });
-
-    expect(searchUserPrompts).not.toHaveBeenCalled();
-    expect(result.usedChroma).toBe(true);
-    expect(result.strategy).toBe('chroma');
-    expect(result.results.prompts).toEqual([userPrompt]);
-  });
-
   it('does not supplement categories that were not requested', async () => {
     const queryChroma = mock(() => Promise.resolve({
       ids: [7],
@@ -386,25 +306,6 @@ describe('SearchOrchestrator per-category SQLite supplement', () => {
     expect(result.strategy).toBe('chroma');
     expect(result.results.prompts).toEqual([userPrompt]);
     expect(result.results.observations).toHaveLength(0);
-  });
-
-
-  it('does not narrow the SQLite supplement to a recency window when no dateRange is given', async () => {
-    const queryChroma = mock(() => Promise.resolve({
-      ids: [7],
-      distances: [0.1],
-      metadatas: [{ sqlite_id: 7, doc_type: 'user_prompt', created_at_epoch: Date.now() }],
-    }));
-    const searchObservations = mock(() => []);
-    const getUserPromptsByIds = mock(() => [userPrompt]);
-    const orchestrator = buildOrchestrator({ queryChroma, searchObservations, getUserPromptsByIds });
-
-    await orchestrator.search({
-      query: 'テスト',
-      searchType: 'all',
-      limit: 5,
-    });
-
     const supplementOptions = (searchObservations.mock.calls[0] as any[])[1];
     expect(supplementOptions.dateRange).toBeUndefined();
   });
@@ -430,5 +331,50 @@ describe('SearchOrchestrator per-category SQLite supplement', () => {
     expect(searchObservations).toHaveBeenCalledWith('テスト', expect.objectContaining({
       dateRange,
     }));
+  });
+
+  it('sorts supplemented partial pages by date_desc when orderBy is omitted', async () => {
+    const now = Date.now();
+    const oldest = { ...observation, id: 1, title: 'oldest', created_at_epoch: now - 5_000 };
+    const middle = { ...observation, id: 2, title: 'middle', created_at_epoch: now - 2_000 };
+    const newest = { ...observation, id: 3, title: 'newest', created_at_epoch: now - 1_000 };
+
+    // Return candidateLimit IDs with only `oldest` hydrating so Chroma hits the
+    // semantic work cap with a partial page (< limit) and triggers SQLite refill.
+    const queryChroma = mock((_query: string, candidateLimit: number) => Promise.resolve({
+      ids: [1, ...Array.from({ length: Math.max(0, candidateLimit - 1) }, (_, idx) => 10_000 + idx)],
+      distances: Array(candidateLimit).fill(0.1),
+      metadatas: [
+        { sqlite_id: 1, doc_type: 'observation', created_at_epoch: oldest.created_at_epoch },
+        ...Array.from({ length: Math.max(0, candidateLimit - 1) }, (_, idx) => ({
+          sqlite_id: 10_000 + idx,
+          doc_type: 'observation',
+          created_at_epoch: now - 6_000,
+        })),
+      ],
+    }));
+    const getObservationsByIds = mock((ids: number[]) => (ids.includes(1) ? [oldest] : []));
+    const searchObservations = mock(() => [newest, middle, oldest]);
+    const orchestrator = buildOrchestrator({ queryChroma, searchObservations, getObservationsByIds });
+
+    const implicitDefault = await orchestrator.search({
+      query: 'auth',
+      searchType: 'observations',
+      project: 'orchestrator-project',
+      limit: 2,
+    });
+    const explicitDesc = await orchestrator.search({
+      query: 'auth',
+      searchType: 'observations',
+      project: 'orchestrator-project',
+      limit: 2,
+      orderBy: 'date_desc',
+    });
+
+    expect(implicitDefault.strategy).toBe('hybrid');
+    expect(implicitDefault.results.observations.map(row => row.id)).toEqual([3, 2]);
+    expect(implicitDefault.results.observations.map(row => row.id)).toEqual(
+      explicitDesc.results.observations.map(row => row.id),
+    );
   });
 });

@@ -21,8 +21,8 @@ const UNKNOWN_PROJECT_NAME = 'unknown-project';
  * authoritative cwd (worker, transcript, worktree) must not route through this.
  */
 export function resolveHookProjectPath(cwd: string | null | undefined): string | null {
-  const claudeProjectDir = process.env[CLAUDE_PROJECT_DIR_ENV]?.trim();
-  if (claudeProjectDir) {
+  const claudeProjectDir = process.env[CLAUDE_PROJECT_DIR_ENV];
+  if (claudeProjectDir?.trim()) {
     return claudeProjectDir;
   }
   if (!cwd || cwd.trim() === '') {
@@ -45,7 +45,10 @@ function findGitRepoRoot(dir: string): string | null {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
-    }).trim();
+    }).replace(/\n$/, '');
+    // Git adds one LF. Whitespace before it belongs to the checkout path:
+    // trim() collapses distinct repositories and can point worktree detection
+    // at a different checkout (for example `topic ` versus `topic`).
     return root || null;
   } catch (error: unknown) {
     const err = error instanceof Error ? error : new Error(String(error));
@@ -78,7 +81,7 @@ function realpathOrSelf(dir: string): string {
 
 function isWithin(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 /**
@@ -121,6 +124,11 @@ function findMarkerProjectRoot(dir: string): string | null {
     current = parent;
   }
   return null;
+}
+
+/** Exact checkout or explicit project marker. Unlike a display key, this is an on-disk scope. */
+export function localWorkspaceRoot(dir: string): string | null {
+  return findGitRepoRoot(dir) ?? findMarkerProjectRoot(dir);
 }
 
 /** The project name for the directory that names it (git toplevel, marker root, or cwd). */
@@ -359,6 +367,14 @@ export function getProjectContext(
   cwd: string | null | undefined,
   platform: NodeJS.Platform = process.platform,
 ): ProjectContext {
+  return getProjectContextWithRoot(cwd, platform).context;
+}
+
+/** Reuse the resolved Git root when a caller also needs project-relative file paths. */
+export function getProjectContextWithRoot(
+  cwd: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): { context: ProjectContext; repoRoot: string | null } {
   // fork, deprecated: CLAUDE_MEM_PROJECT_ROOT replaces the cwd as the anchor
   // every rule below resolves from, so an environment covering the root still
   // names it. See fork-notes/misc-deltas.md "Project identity".
@@ -370,7 +386,10 @@ export function getProjectContext(
 
   if (!cwd || cwd.trim() === '') {
     const fallback = getProjectName(cwd, platform);
-    return { primary: fallback, parent: null, isWorktree: false, isSubmodule: false, allProjects: [fallback], keySource: 'path' };
+    return {
+      context: { primary: fallback, parent: null, isWorktree: false, isSubmodule: false, allProjects: [fallback], keySource: 'path' },
+      repoRoot: null,
+    };
   }
 
   const expandedCwd = expandHome(cwd, platform);
@@ -394,7 +413,61 @@ export function getProjectContext(
   // derived keys stay readable by default. An explicit inherit list replaces
   // them, letting a child project choose its own read boundary (#4782).
   const environment = matchProjectEnvironment(expandedCwd, loadProjectEnvironments());
-  return environment ? withPrimaryKey(derivedContext, environment.name, 'environment', environment.inherit) : derivedContext;
+  return {
+    context: environment ? withPrimaryKey(derivedContext, environment.name, 'environment', environment.inherit) : derivedContext,
+    repoRoot,
+  };
+}
+
+const ABSOLUTE_FILESYSTEM_PATH_PATTERN = /^(\/|[A-Za-z]:[\\/]|\\\\)/;
+const WINDOWS_DRIVE_ROOT_PATTERN = /^([A-Za-z]):/;
+
+/**
+ * True when `value` names an absolute filesystem path on any platform: POSIX
+ * (`/...`), Windows drive (`C:\...`, `C:/...`), or UNC (`\\...`). Tested on the
+ * trimmed value so caller padding cannot hide the leading separator.
+ */
+export function isAbsoluteFilesystemPath(value: string): boolean {
+  return ABSOLUTE_FILESYSTEM_PATH_PATTERN.test(value.trim());
+}
+
+/**
+ * Normalize an explicitly supplied project (save_memory `project` or
+ * `metadata.project`) into a project identity. An absolute filesystem path
+ * names a checkout, not a project, so it reduces to a project identity.
+ *
+ * On a Windows host the whole path goes through `getProjectContext`, just like
+ * a POSIX path, so named environments, `git-remote` slugs, worktree compound
+ * keys and `.claude-mem-project` markers still apply. Native git/path
+ * resolution cannot see a Windows path supplied from a non-Windows host; there
+ * the path is split lexically with `path.win32`, and a root has no basename, so
+ * it falls back to `drive-<LETTER>` or `unknown-project`. Non-absolute values
+ * are already identities — `org/repo` slugs and plain names — and are returned
+ * trimmed.
+ *
+ * The Windows-host branch cannot be regression-tested on a POSIX host: it is
+ * selected by `process.platform`, and simulating it there would fake the
+ * native git/filesystem resolution that distinguishes it from the fallback.
+ */
+export function normalizeExplicitProject(raw: string): string {
+  const trimmed = raw.trim();
+  if (!isAbsoluteFilesystemPath(trimmed)) {
+    return trimmed;
+  }
+
+  // Windows-host paths name real checkouts: use the same context pipeline as
+  // POSIX paths. The lexical fallback is only for Windows-shaped paths that a
+  // non-Windows host cannot resolve natively.
+  if (process.platform !== 'win32' && (/^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed))) {
+    const basename = path.win32.basename(trimmed);
+    if (basename) {
+      return basename;
+    }
+    const driveMatch = trimmed.match(WINDOWS_DRIVE_ROOT_PATTERN);
+    return driveMatch ? `drive-${driveMatch[1].toUpperCase()}` : UNKNOWN_PROJECT_NAME;
+  }
+
+  return getProjectContext(trimmed).primary;
 }
 
 let projectRootDeprecationWarned = false;

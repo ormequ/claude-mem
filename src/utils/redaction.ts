@@ -96,7 +96,39 @@ const GENERIC_TOKEN_REGEX = new RegExp([
   `(?<=${LINE_START}${BARE_TOKEN_KEY}:[ \\t]{1,8}${OPTIONAL_QUOTE})${GENERIC_VALUE}(?=${LINE_END})`,
 ].join('|'), 'gi');
 
+// The worker scans tool I/O as JSON.stringify(...) (worker/http/shared.ts), so a
+// newline, tab or carriage return right before a key arrives as the two
+// characters `\n`, `\t` or `\r`. The letter is a word character, so a pattern
+// that starts with `\b` can't match there, and a key printed at the start of a
+// line was stored verbatim. Every `\b` that opens a pattern or one of its
+// alternatives also accepts that escaped pair, the way ASSIGNMENT_START does
+// for the generic patterns.
+const ESCAPED_WHITESPACE_OR_WORD_BOUNDARY = String.raw`(?:(?<=\\[nrt])|\b)`;
+function matchAfterEscapedWhitespace(pattern: RedactionPattern): RedactionPattern {
+  const source = pattern.regex.source.replace(/(^|\||\(\?:)\\b/g, `$1${ESCAPED_WHITESPACE_OR_WORD_BOUNDARY}`);
+  return { ...pattern, regex: new RegExp(source, pattern.regex.flags) };
+}
+
+// A Cookie/Set-Cookie header value runs to a line end, a quote, a backtick, a
+// backslash (an escaped `\n` or `\"` in JSON text) or a `<` (a marker).
+const COOKIE_VALUE_CHAR = String.raw`[^\\\n\r"'\`<]`;
+
 export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
+  // A `Cookie`/`Set-Cookie` header value is a session credential whatever the
+  // cookie is named (`Cookie: sessionid=...`, `set-cookie: sid=...`), as printed
+  // by `curl -v`, a proxy log or a captured response dump. Only the value is
+  // replaced, so the key stays readable. The Cowork shim has redacted these
+  // since the plugin landed (its COOKIE_RE, #3733), so the same session text
+  // was redacted on the way to cmem.ai and stored verbatim by the local worker.
+  // keyedLookbehind takes JSON-escaped keys (`\"Cookie\":\"…\"`); an optional
+  // `[` takes the first entry of Node's `"set-cookie": ["…"]` array. The value
+  // stops at a line end, a quote or a backslash, so in `JSON.stringify` text it
+  // ends before an escaped `\n` or `\"` and leaves the rest of the payload and
+  // its JSON intact, and at `<`, so it never re-redacts its own marker. The
+  // 4-char floor keeps a bare `Cookie: x` placeholder out. First in the list:
+  // the whole header value goes before a vendor pattern can split it with its
+  // marker and leave a later cookie in the same header readable.
+  { name: 'cookie_header',   regex: new RegExp(`(?<=(?:\\b(?:set-)?cookie)${OPTIONAL_QUOTE}${BOUNDED_SPACE}[=:]${BOUNDED_SPACE}(?:\\[${BOUNDED_SPACE})?${OPTIONAL_QUOTE})(?![ \\t])${COOKIE_VALUE_CHAR}{4,}`, 'gi') },
   // The password in a URL's userinfo: `postgres://app:hunter2@db/prod`,
   // `redis://:hunter2@cache:6379/0`, `https://user:pass@host/repo.git` (what
   // `git remote -v` and a DATABASE_URL print). Only the password is replaced,
@@ -176,6 +208,14 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // starts `AgE` (pypi.org and test.pypi.org alike), printed by `twine`,
   // `uv publish` and `~/.pypirc` dumps. Real tokens run past 150 characters.
   { name: 'pypi_token',      regex: /\bpypi-AgE[A-Za-z0-9_-]{50,}(?!\w)/g },
+  // Databricks personal access tokens (`dapi` + 32 hex, sometimes with a
+  // `-<digit>` suffix) that DATABRICKS_TOKEN, `~/.databrickscfg` and
+  // `databricks tokens create` print, and HashiCorp Vault service and batch
+  // tokens (`hvs.` + 90-120 and `hvb.` + 138-300 base64url chars) that
+  // VAULT_TOKEN, `~/.vault-token` and `vault login` / `vault token create`
+  // print.
+  { name: 'databricks_token', regex: /\bdapi[a-f0-9]{32}(?:-\d)?(?!\w)/g },
+  { name: 'vault_token',     regex: /\b(?:hvs\.[\w-]{90,120}|hvb\.[\w-]{138,300})(?![\w-])/g },
   // Two OpenAI-compatible providers this project onboards users for
   // (src/shared/openai-compat-presets.ts): NVIDIA NIM issues `nvapi-` keys and
   // Runcrate issues `rc_live_` keys. Both presets tell the user the prefix in
@@ -190,6 +230,39 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // print. Neither prefix is claimed by openai_key, so they stayed in the text.
   { name: 'groq_key',        regex: /\bgsk_[A-Za-z0-9]{52}(?!\w)/g },
   { name: 'xai_key',         regex: /\bxai-[A-Za-z0-9_]{80}(?!\w)/g },
+  // Perplexity API keys (`pplx-` + 48 alphanumerics): an LLM provider key
+  // that `.env` files, `export PERPLEXITY_API_KEY=…` lines and `curl -H
+  // "Authorization: Bearer …"` commands print. The prefix is not claimed by
+  // openai_key, and Perplexity model ids share it (`pplx-embed-v1-4b`), so
+  // the fixed 48-char alphanumeric body keeps the model ids out.
+  { name: 'perplexity_key',  regex: /\bpplx-[A-Za-z0-9]{48}(?!\w)/g },
+  // Supabase personal access tokens (`sbp_` + 40 hex, what `supabase login`
+  // stores and SUPABASE_ACCESS_TOKEN holds) and Sentry auth tokens: personal
+  // ones (`sntryu_` + 64 hex) and organization ones (`sntrys_` + a base64
+  // payload + `_` + a 43-char base64 secret), which SENTRY_AUTH_TOKEN lines,
+  // `.sentryclirc` dumps and source-map upload commands print.
+  { name: 'supabase_token',  regex: /\bsbp_[a-f0-9]{40}(?!\w)/g },
+  { name: 'sentry_token',    regex: /\b(?:sntryu_[a-f0-9]{64}(?!\w)|sntrys_[A-Za-z0-9+\/]{20,}={0,2}_[A-Za-z0-9+\/]{43}(?![\w+\/]))/g },
+  // Grafana tokens: service account tokens (`glsa_` + 32 alphanumerics + `_`
+  // + an 8-hex checksum) and Grafana Cloud access policy / API tokens (`glc_`
+  // + a base64 payload), which GRAFANA_TOKEN / GRAFANA_SERVICE_ACCOUNT_TOKEN
+  // lines, Terraform provider configs and `curl -H "Authorization: Bearer …"`
+  // commands print. Postman API keys (`PMAK-` + 24 hex + `-` + 34 hex), which
+  // POSTMAN_API_KEY lines and `newman` / `postman` CLI commands print.
+  { name: 'grafana_token',   regex: /\b(?:glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}(?!\w)|glc_[A-Za-z0-9+\/]{32,400}={0,2}(?![\w+\/=]))/g },
+  { name: 'postman_key',     regex: /\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}(?!\w)/g },
+  // Pulumi access tokens (`pul-` + 40 hex), which PULUMI_ACCESS_TOKEN lines,
+  // `pulumi login` output and CI configs print. Doppler personal tokens
+  // (`dp.pt.` + 43 alphanumerics), which DOPPLER_TOKEN lines and
+  // `doppler configure` dumps print.
+  { name: 'pulumi_token',    regex: /\bpul-[a-f0-9]{40}(?!\w)/g },
+  { name: 'doppler_token',   regex: /\bdp\.pt\.[A-Za-z0-9]{43}(?!\w)/g },
+  // Heroku API keys in the current format (`HRKU-AA` + 58 characters), which
+  // HEROKU_API_KEY lines, `heroku auth:token` output and ~/.netrc dumps print.
+  // Atlassian API tokens (`ATATT3` + 186 characters), which JIRA_API_TOKEN /
+  // CONFLUENCE_API_TOKEN lines and `acli` / `curl -u user:token` commands print.
+  { name: 'heroku_key',      regex: /\bHRKU-AA[0-9A-Za-z_-]{58}(?![\w-])/g },
+  { name: 'atlassian_token', regex: /\bATATT3[A-Za-z0-9_=-]{186}(?![\w=-])/g },
   // Incoming webhook URLs carry their secret in the path, so anyone holding
   // one can post to the channel: Slack (`hooks.slack.com/services/T…/B…/…`,
   // plus workflow and trigger URLs) and Discord (`discord.com/api/webhooks/
@@ -204,7 +277,7 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // claude-mem's own credentials: server API keys (`cmem_` + 43 base64url
   // chars, server-bootstrap.ts createRawApiKey) and cmem.ai Pro memory keys.
   { name: 'claude_mem_key',  regex: /\bcmem_[A-Za-z0-9_-]{32,}|\bcm_pro_[A-Za-z0-9_-]{8,}/g },
-];
+].map(matchAfterEscapedWhitespace);
 
 // Generic, lower-confidence built-ins (issue #4745): credentials that carry no
 // vendor prefix. Opt-in on top of redaction (CLAUDE_MEM_REDACT_GENERIC_ENABLED,
@@ -230,6 +303,37 @@ export const GENERIC_REDACTION_PATTERNS: RedactionPattern[] = [
 const MAX_INPUT_CHARS = 1024 * 1024;
 export const OVERSIZE_MARKER = "<redacted type='oversize'/>";
 
+// redactSensitive runs once per captured field (the tag-stripping choke
+// point) and once per string in a structured payload, so custom patterns are
+// compiled once per regex source rather than on every call, and a pattern
+// that does not compile (or has no name) warns once instead of on every field
+// until settings.json is fixed. Same approach as CLAUDE_MEM_SKIP_BASH_PATTERNS
+// (src/shared/shell-command-skip.ts). A cached `null` marks an invalid regex.
+// Entries are added only per distinct pattern source written into settings.
+const customPatternCache = new Map<string, RegExp | null>();
+const warnedCustomPatterns = new Set<string>();
+
+function warnCustomPatternOnce(key: string, warn: () => void): void {
+  if (warnedCustomPatterns.has(key)) return;
+  warnedCustomPatterns.add(key);
+  warn();
+}
+
+function compileCustomPattern(name: string, source: string): RegExp | null {
+  const cached = customPatternCache.get(source);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null = null;
+  try {
+    compiled = new RegExp(source, 'g');
+  } catch (error) {
+    warnCustomPatternOnce(`invalid\0${source}`, () =>
+      logger.warn('REDACT', `custom pattern "${name}" is not a valid regex, so nothing is being redacted for it`, { name },
+        error instanceof Error ? error : new Error(String(error))));
+  }
+  customPatternCache.set(source, compiled);
+  return compiled;
+}
+
 export function redactSensitive(input: string, config: RedactionConfig): RedactionResult {
   if (!config.enabled || input.length === 0) {
     return { redacted: input, counts: {}, oversize: false };
@@ -249,14 +353,12 @@ export function redactSensitive(input: string, config: RedactionConfig): Redacti
   const compiledCustom: RedactionPattern[] = [];
   for (const cp of config.customPatterns ?? []) {
     if (!cp.name || cp.name.length === 0) {
-      logger.warn('REDACT', 'custom pattern skipped: missing name', undefined, { pattern: cp });
+      warnCustomPatternOnce(`nameless\0${cp.regex}`, () =>
+        logger.warn('REDACT', 'custom pattern has no name, so nothing is being redacted for it', undefined, { pattern: cp }));
       continue;
     }
-    try {
-      compiledCustom.push({ name: cp.name, regex: new RegExp(cp.regex, 'g') });
-    } catch (error) {
-      logger.warn('REDACT', 'custom pattern skipped: invalid regex', { name: cp.name }, error instanceof Error ? error : new Error(String(error)));
-    }
+    const regex = compileCustomPattern(cp.name, cp.regex);
+    if (regex) compiledCustom.push({ name: cp.name, regex });
   }
 
   const allPatterns: RedactionPattern[] = [
@@ -304,20 +406,25 @@ interface RedactionSettings {
   [key: string]: string;
 }
 
-function safeParseCustomPatterns(raw: string): { name: string; regex: string }[] {
-  if (!raw || raw.trim() === '') return [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      logger.warn('REDACT', 'CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring');
+// settings.json is hand-edited JSON, so the patterns may be saved as a JSON
+// array as well as the JSON text of one (an env override is always text).
+function safeParseCustomPatterns(raw: unknown): { name: string; regex: string }[] {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      logger.warn('REDACT', 'failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON',
+        undefined, error instanceof Error ? error : new Error(String(error)));
       return [];
     }
-    return parsed.filter((p) => p && typeof p.name === 'string' && typeof p.regex === 'string');
-  } catch (error) {
-    logger.warn('REDACT', 'failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON',
-      undefined, error instanceof Error ? error : new Error(String(error)));
+  }
+  if (!Array.isArray(parsed)) {
+    logger.warn('REDACT', 'CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring');
     return [];
   }
+  return parsed.filter((p) => p && typeof p.name === 'string' && typeof p.regex === 'string');
 }
 
 export function loadRedactionConfig(settings: Partial<RedactionSettings>): RedactionConfig {
@@ -493,6 +600,20 @@ function awsSecretKeyMarkerForKeyedValue(key: string, value: string, config: Red
   return "<redacted type='aws_secret_key'/>";
 }
 
+// The cookie_header text pattern anchors on `Cookie: …`, so a header object
+// like `{"headers": {"Cookie": "sessionid=…"}}` (or Node's `"set-cookie":
+// [...]` array) needs the key paired with the value again. It is a built-in,
+// so it applies whether or not the generic group is on, and it replaces the
+// whole value even when a vendor pattern matched part of it, so a later cookie
+// in the same header never stays readable.
+const COOKIE_KEY = /^(?:set-)?cookie$/i;
+
+function cookieMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (config.disabledBuiltinPatterns?.includes('cookie_header')) return null;
+  if (!COOKIE_KEY.test(key) || value.trim().length < 4) return null;
+  return "<redacted type='cookie_header'/>";
+}
+
 /**
  * The value with every string in it (object values and array items, at any
  * depth) redacted, while redaction is on; the caller's value is not mutated.
@@ -503,6 +624,8 @@ export function redactJsonStrings<T>(value: T, config: RedactionConfig = getReda
   if (!config.enabled) return value;
   const walk = (node: unknown, key?: string): unknown => {
     if (typeof node === 'string') {
+      const cookieMarker = key === undefined ? null : cookieMarkerForKeyedValue(key, node, config);
+      if (cookieMarker) return cookieMarker;
       const result = redactSensitive(node, config);
       if (key === undefined || Object.keys(result.counts).length > 0) return result.redacted;
       return awsSessionTokenMarkerForKeyedValue(key, node, config)
@@ -512,7 +635,9 @@ export function redactJsonStrings<T>(value: T, config: RedactionConfig = getReda
         ?? genericMarkerForKeyedValue(key, node, config)
         ?? result.redacted;
     }
-    if (Array.isArray(node)) return node.map((child) => walk(child));
+    // Array items carry no key of their own; only a cookie header's entries
+    // (Node's `set-cookie` array) keep the parent key for the pairing above.
+    if (Array.isArray(node)) return node.map((child) => walk(child, key !== undefined && COOKIE_KEY.test(key) ? key : undefined));
     if (node !== null && typeof node === 'object') {
       return Object.fromEntries(Object.entries(node).map(([childKey, child]) => [childKey, walk(child, childKey)]));
     }
@@ -523,6 +648,8 @@ export function redactJsonStrings<T>(value: T, config: RedactionConfig = getReda
 
 // Test helper — resets the cache so unit tests can re-stub settings.
 export function _resetRedactionConfigCache(): void {
+  customPatternCache.clear();
+  warnedCustomPatterns.clear();
   cachedConfig = null;
   cacheStamp = 0;
   lastLoadedConfig = null;
