@@ -3558,7 +3558,8 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     const legacyDefault = provider === undefined && !savedSetup.install
       && existsSync(join(marketplaceDirectory(), 'plugin', '.claude-plugin', 'plugin.json'));
     if ((isInteractive && isPersistedProvider(provider)) || legacyDefault) {
-      options.provider = isPersistedProvider(provider) ? provider : 'claude';
+      // fork: an unset provider means the fork default (openai-compatible), not upstream's claude.
+      options.provider = isPersistedProvider(provider) ? provider : 'openai-compatible';
       options.providerSource = 'persisted';
     }
   }
