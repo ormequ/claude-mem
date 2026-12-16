@@ -10,6 +10,7 @@ const SEMVER_WITH_METADATA_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const versionManifestFilenames = ['plugin.json', 'openclaw.plugin.json', 'package.json'];
 const nonNpmVersionManifests = [
   '.grok-plugin/plugin.json',
+  'claude-mem-cloud/.cursor-plugin/plugin.json',
   'claude-mem-cursor/.cursor-plugin/plugin.json',
   'claude-mem-grok-bot/.cursor-plugin/plugin.json',
 ];

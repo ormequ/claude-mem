@@ -91,13 +91,13 @@ describe('recent context after worktree adoption', () => {
     expect(text).toContain('SUMMARY_middle');
   });
 
-  it('applies the platform filter before the shared recent-session limit', async () => {
+  it('ignores the platform when applying the shared recent-session limit (fork)', async () => {
     session('adopted_cursor', 'app/finished', 1, 'cursor');
     session('new_claude', 'app', 2);
     adopt('app/finished', 'app');
     const text = await recent('app', 1, 'Cursor');
-    expect(text).toContain('SUMMARY_adopted_cursor');
-    expect(text).not.toContain('SUMMARY_new_claude');
+    expect(text).toContain('SUMMARY_new_claude');
+    expect(text).not.toContain('SUMMARY_adopted_cursor');
   });
 
   it('retains in-progress observations from an adopted session without a summary', async () => {

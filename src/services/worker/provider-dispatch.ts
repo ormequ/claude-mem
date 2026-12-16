@@ -200,12 +200,14 @@ function scopeContextFrom(
   sessionModel?: string,
   sessionProvider?: string,
   hostCwd?: string,
+  claudeProfile?: string,
 ): ProviderScopeContext | undefined {
-  if (!sessionModel && !sessionProvider && !hostCwd) return undefined;
+  if (!sessionModel && !sessionProvider && !hostCwd && !claudeProfile) return undefined;
   return {
     ...(sessionModel ? { sessionModel } : {}),
     ...(sessionProvider ? { sessionProvider } : {}),
     ...(hostCwd ? { hostCwd } : {}),
+    ...(claudeProfile ? { claudeProfile } : {}),
   };
 }
 
@@ -433,12 +435,13 @@ export function getSelectedProvider(
   sessionModel?: string,
   sessionProvider?: string,
   hostCwd?: string,
+  claudeProfile?: string,
   project?: string | null,
 ): SelectableProvider {
   // FORK: CLAUDE_MEM_PROJECT_PROVIDERS pins a project's provider ahead of everything.
   const pinned = pinnedProviderFor(project);
   if (pinned) return pinned;
-  const scopeContext = scopeContextFrom(sessionModel, sessionProvider, hostCwd);
+  const scopeContext = scopeContextFrom(sessionModel, sessionProvider, hostCwd, claudeProfile);
   return routedProviderFor(primaryFor(platformSource, sessionModel), platformSource, sessionModel, scopeContext);
 }
 
@@ -551,12 +554,14 @@ const quotaNoticeResolution: QuotaFallbackResolver = (held, nowMs, activeHolds) 
     .map(hold => ({
       provider: hold.provider,
       ...(hold.profile ? { profile: hold.profile } : {}),
+      ...(hold.accountScoped ? { accountScoped: true } : {}),
       ...(hold.scope ? { scope: hold.scope } : {}),
       displayName: displayName(hold.provider, hold.auth ?? mainAuth),
       retryName: retryName(hold.provider, hold.auth ?? mainAuth),
       role: hold.provider === main && !(main === 'claude' && hold.auth && hold.auth !== mainAuth) ? 'main' : 'backup',
       until: hold.until,
       ...(hold.auth ? { auth: hold.auth } : {}),
+      ...(hold.credentialKey ? { credentialKey: hold.credentialKey } : {}),
       ...(hold.reason ? { reason: hold.reason } : {}),
     }));
   const selectedProvider = getSelectedProvider();
@@ -645,12 +650,13 @@ export function selectProviderForGenerator(
   sessionModel?: string,
   sessionProvider?: string,
   hostCwd?: string,
+  claudeProfile?: string,
   project?: string | null,
 ): ProviderSelection {
   // FORK: CLAUDE_MEM_PROJECT_PROVIDERS pins a project's provider ahead of everything.
   const pinned = pinnedProviderFor(project);
   if (pinned) return { provider: pinned, gatewayProbeClaimId: null };
-  const scopeContext = scopeContextFrom(sessionModel, sessionProvider, hostCwd);
+  const scopeContext = scopeContextFrom(sessionModel, sessionProvider, hostCwd, claudeProfile);
   return selectForPrimary(primaryFor(platformSource, sessionModel), platformSource, sessionModel, scopeContext);
 }
 

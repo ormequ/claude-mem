@@ -1,41 +1,29 @@
 // plan-20 step 2 — `claude-mem project merge <from> <into>` folds one project's
 // memory into another without rewriting any row, and the fold travels to every
 // device through cloud sync as a remap_project op.
-import { afterAll, afterEach, describe, expect, it, mock } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { afterAll, afterEach, describe, expect, it } from 'bun:test';
+import { mkdtempSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import * as realChromaMcpManager from '../../../src/services/sync/ChromaMcpManager.js';
 
-const realChromaMcpManagerSnapshot = { ...realChromaMcpManager };
 
-let chromaFails = false;
-
-mock.module('../../../src/services/sync/ChromaMcpManager.js', () => ({
-  ChromaMcpManager: {
-    getInstance: () => ({
-      callTool: async () => {
-        if (chromaFails) throw new Error('chroma unavailable');
-        return {};
-      }
-    })
-  }
-}));
 
 import { mergeProjectInto } from '../../../src/services/infrastructure/ProjectMerge.js';
 import { SessionStore } from '../../../src/services/sqlite/SessionStore.js';
-import { drainChromaMergeQueue } from '../../../src/services/sync/ChromaMergeDrain.js';
+import { removeTempDir } from '../../helpers/temp-dir.js';
 
 let tempRoot: string | undefined;
 
-afterEach(() => {
-  chromaFails = false;
-  if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+afterEach(async () => {
+  if (tempRoot) {
+    // Unfinalized SQLite statements keep the files open on Windows until GC.
+    Bun.gc(true);
+    await removeTempDir(tempRoot);
+  }
   tempRoot = undefined;
 });
 
 afterAll(() => {
-  mock.module('../../../src/services/sync/ChromaMcpManager.js', () => realChromaMcpManagerSnapshot);
 });
 
 function seed(store: SessionStore, memoryId: string, project: string): number {
@@ -167,9 +155,8 @@ describe('project merge (plan-20)', () => {
     await expect(mergeProjectInto({ from: 'work', into: 'work', dataDirectory })).rejects.toThrow('both "work"');
   });
 
-  // FORK: the merge carries the fork's two adoption side-channels — the
-  // sdk_sessions pointer (prompts resolve their project through their session)
-  // and the ChromaMergeDrain queue flag.
+  // FORK: the merge also moves the sdk_sessions pointer (prompts resolve their
+  // project through their session).
   it('points the merged sessions at <into> too, so their prompts follow', async () => {
     const { dataDirectory, dbPath } = freshDatabase();
     const store = new SessionStore(dbPath);
@@ -202,44 +189,6 @@ describe('project merge (plan-20)', () => {
     const session = verify.db.prepare('SELECT merged_into_project FROM sdk_sessions').get() as { merged_into_project: string | null };
     verify.close();
     expect(session.merged_into_project).toBeNull();
-  });
-
-  it('takes rows off the Chroma merge queue once the inline patch succeeds', async () => {
-    const { dataDirectory, dbPath } = freshDatabase();
-    const store = new SessionStore(dbPath);
-    const obsId = seed(store, 'memory-a', 'frontend');
-    store.close();
-
-    const result = await mergeProjectInto({ from: 'frontend', into: 'work', dataDirectory });
-    expect(result.chromaUpdates).toBe(1);
-
-    const verify = new SessionStore(dbPath);
-    const row = verify.db.prepare('SELECT chroma_merge_synced_at FROM observations WHERE id = ?').get(obsId) as { chroma_merge_synced_at: number | null };
-    verify.close();
-    expect(row.chroma_merge_synced_at).not.toBeNull();
-  });
-
-  it('leaves rows queued for the worker drain when the inline patch fails', async () => {
-    const { dataDirectory, dbPath } = freshDatabase();
-    const store = new SessionStore(dbPath);
-    const obsId = seed(store, 'memory-a', 'frontend');
-    store.close();
-
-    chromaFails = true;
-    const result = await mergeProjectInto({ from: 'frontend', into: 'work', dataDirectory });
-    expect(result.mergedObservations).toBe(1);
-    expect(result.chromaFailed).toBe(1);
-
-    const verify = new SessionStore(dbPath);
-    const patched: Array<{ ids: number[]; project: string }> = [];
-    const drained = await drainChromaMergeQueue(verify.db, {
-      updateMergedIntoProject: async (targets, project) => {
-        patched.push({ ids: targets.map(target => target.sqliteId), project });
-      },
-    });
-    verify.close();
-    expect(drained.patched).toBe(1);
-    expect(patched).toEqual([{ ids: [obsId], project: 'work' }]);
   });
 
   it('still refuses whitespace-only project keys', async () => {

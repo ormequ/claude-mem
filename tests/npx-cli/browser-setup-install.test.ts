@@ -537,7 +537,7 @@ describe.skip('install in GUI mode (interactive TTY, no --provider)', () => {
 
     expect((await browserPost('/api/setup/complete', {})).status).toBe(200);
     await install;
-    expect(lines.join('\n')).toMatch(/Account: .*CMEM Pro .*Free Trial active/);
+    expect(lines.join('\n')).toMatch(/Account: .*CMEM Pro connected/);
     expect(lines.join('\n')).not.toContain('Open this URL');
     expect(unexpected).toEqual([]);
   });
@@ -616,7 +616,7 @@ describe.skip('install in GUI mode (interactive TTY, no --provider)', () => {
     await install;
     expect(workerStarts).toBe(2);
     expect(extraction.restartsWhileRunning).toBe(0);
-    expect(lines.join('\n')).toMatch(/Account: .*CMEM Pro .*Free Trial active/);
+    expect(lines.join('\n')).toMatch(/Account: .*CMEM Pro connected/);
   });
 
   it('a machine with a saved signup reopens the GUI without repeating the terminal questions', async () => {
@@ -752,7 +752,7 @@ describe('update keeps completed setup and asks only for missing requirements', 
       await runInstallCommand(options);
       expectPureUpdate();
       expect(readFileSync(settingsPath, 'utf8')).toBe(before);
-      expect(options.provider).toBe('claude');
+      expect(options.provider).toBe('openai-compatible'); // fork default
     } finally { rmSync(join(markerDir, 'plugin.json'), { force: true }); }
   });
 

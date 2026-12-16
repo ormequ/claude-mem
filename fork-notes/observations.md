@@ -105,7 +105,7 @@ one fork-owned module. Rationale and measurements live in
   `Skill` / `SlashCommand` / `ListMcpResourcesTool` stay skipped. `ExitPlanMode` was never in
   the list, so approved plans always came through. Re-sync: drop it from the default again.
 - **Memory is written AND queried in English** (DEC-06 amendment, see
-  `.scratches/2026-07-31-audit-decisions.md`). Chroma runs an English-only embedder, so a
+  `.scratches/2026-07-31-audit-decisions.md`). Chroma ran an English-only embedder, so a
   Russian query lands in a region where texts are similar by script rather than meaning and
   returns confident, unrelated results — an all-English corpus does not fix that, because the
   *query* is what degenerates. Two read-side deltas: `plugin/skills/mem-search/SKILL.md`
@@ -116,6 +116,9 @@ one fork-owned module. Rationale and measurements live in
   via ollama, re-embedding ~26k rows, a third runtime dependency) — do not re-open them
   without re-reading that amendment. **Corollary for any retrieval eval: write the questions
   in English, or it measures the embedder instead of the store.**
+  **Since v17.11 the embedder half of this reason is gone:** the worker embeds with a
+  multilingual model. Keyword search over an English corpus still needs English words, so the
+  rule stands until it is re-measured.
 - **`prompt_version` tag on every observation**, as `<mode id>@<version>` (e.g. `code@1.1.0`),
   in the existing `metadata` JSON — read it with `json_extract(metadata, '$.prompt_version')`.
   Deliberately not a column: `metadata` is already threaded through the same INSERT, so this
@@ -124,7 +127,7 @@ one fork-owned module. Rationale and measurements live in
   `src/services/worker/agents/prompt-version.ts` (fork-owned) so the delta inside upstream's
   `ResponseProcessor.ts` is an import plus one line in the existing `labeledObservations` map.
   The mode id comes from settings, not `mode.name`, which is a display string that differs per
-  translation override. Not done: the embedder version tag — it belongs at the Chroma sync
+  translation override. Not done: the embedder version tag — it belongs at the embedding
   site and has no pending change to catch now that both sides are English.
 - **Viewer kinds for `finding` / `failed_attempt`** (v17.2 merge). Upstream's
   `tests/viewer/category.test.ts` requires every code-mode type to be a filterable viewer kind, so

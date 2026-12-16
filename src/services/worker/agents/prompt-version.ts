@@ -2,7 +2,7 @@
 //
 // Kept out of ResponseProcessor (an upstream file) on purpose: fork-authored logic lives in
 // fork-owned modules so an upstream touch is an import conflict, not a hand-port. Same reason
-// `file-staleness.ts` and `ChromaMergeDrain.ts` are separate. See FORK_NOTES.md.
+// `file-staleness.ts` is separate. See FORK_NOTES.md.
 
 import { logger } from '../../../utils/logger.js';
 import { ModeManager } from '../../domain/ModeManager.js';

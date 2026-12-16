@@ -400,8 +400,8 @@ describe('paused in-memory session recovery', () => {
     // the session's current model, so a bare custom endpoint can dispatch to
     // openai-compatible instead of silently falling through to Claude.
     // fork: the session's project rides along last, for CLAUDE_MEM_PROJECT_PROVIDERS pinning.
-    expect(providerDispatch.getSelectedProvider).toHaveBeenCalledWith(session.platformSource, 'session-model', undefined, undefined, session.project);
-    expect(providerDispatch.selectProviderForGenerator).toHaveBeenCalledWith(session.platformSource, 'session-model', undefined, undefined, session.project);
+    expect(providerDispatch.getSelectedProvider).toHaveBeenCalledWith(session.platformSource, 'session-model', undefined, undefined, undefined, session.project);
+    expect(providerDispatch.selectProviderForGenerator).toHaveBeenCalledWith(session.platformSource, 'session-model', undefined, undefined, undefined, session.project);
   });
 
   it('does not list an exhausted session that restarted and then paused with its own retry scheduled (#5405)', () => {

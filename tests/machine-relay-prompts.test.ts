@@ -2,6 +2,9 @@ import { test, expect } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { isMachineRelayPrompt, notMachineRelaySql } from '../src/shared/user-prompts.js';
 import { SessionStore } from '../src/services/sqlite/SessionStore.js';
+import { SessionSearch } from '../src/services/sqlite/SessionSearch.js';
+import { SearchOrchestrator } from '../src/services/worker/search/SearchOrchestrator.js';
+import { fixedVectorSearch, rankedHits } from './helpers/vector-search.js';
 
 const RELAY = '<agent-message from="impl-task1">\n**Status:** DONE';
 const CROSS = '<cross-session-message from="other">hi</cross-session-message>';
@@ -81,4 +84,21 @@ test('notMachineRelaySql filters the same rows the TS predicate does', () => {
   expect(kept.map(r => r.prompt_text)).toEqual(
     ALL.filter(t => !isMachineRelayPrompt(t))
   );
+});
+
+test('search by meaning drops relay prompts the vector index ranked first', async () => {
+  const store = new SessionStore(':memory:');
+  try {
+    const session = store.createSDKSession('relay-search', 'relay-project', HUMAN);
+    store.saveUserPrompt('relay-search', 1, RELAY, session);
+    store.saveUserPrompt('relay-search', 2, HUMAN, session);
+    const rows = store.db.query('SELECT id, prompt_text FROM user_prompts ORDER BY id').all() as Array<{ id: number; prompt_text: string }>;
+    const orchestrator = new SearchOrchestrator(new SessionSearch(store.db), store,
+      fixedVectorSearch(rankedHits('prompt', rows.map(row => row.id))));
+    const { results } = await orchestrator.search({ query: 'ledger', type: 'prompts', project: 'relay-project' });
+    expect(rows.map(row => row.prompt_text)).toContain(RELAY);
+    expect(results.prompts.map(prompt => prompt.prompt_text)).toEqual([HUMAN]);
+  } finally {
+    store.close();
+  }
 });

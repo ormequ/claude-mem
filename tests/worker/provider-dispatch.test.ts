@@ -121,14 +121,14 @@ describe('provider-dispatch', () => {
 
     it('routes the pinned project and its worktrees to the pinned provider', () => {
       for (const project of ['personal', 'personal/feature-x']) {
-        expect(selectProviderForGenerator(undefined, undefined, undefined, undefined, project).provider).toBe('claude');
-        expect(getSelectedProvider(undefined, undefined, undefined, undefined, project)).toBe('claude');
+        expect(selectProviderForGenerator(undefined, undefined, undefined, undefined, undefined, project).provider).toBe('claude');
+        expect(getSelectedProvider(undefined, undefined, undefined, undefined, undefined, project)).toBe('claude');
       }
     });
 
     it('leaves other projects, look-alike names and unknown sessions on the global provider', () => {
       for (const project of ['main', 'personal-site', undefined]) {
-        expect(selectProviderForGenerator(undefined, undefined, undefined, undefined, project).provider).toBe('openai-compatible');
+        expect(selectProviderForGenerator(undefined, undefined, undefined, undefined, undefined, project).provider).toBe('openai-compatible');
       }
     });
 

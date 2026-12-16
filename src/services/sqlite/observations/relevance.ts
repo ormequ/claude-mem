@@ -15,7 +15,7 @@
 //      both the hook path and the `session_start_context` preview).
 //
 // WHAT DOES NOT INCREMENT IT, deliberately: search-index listings. `search`
-// returns truncated rows, and semantic search hydrates Chroma-matched ids
+// returns truncated rows, and semantic search hydrates vector-matched ids
 // through `getObservationsByIds` to render that same listing — so counting
 // there would make "matched a query" indistinguishable from "was used", which
 // is the distinction the counter exists to draw. That is also why the bump

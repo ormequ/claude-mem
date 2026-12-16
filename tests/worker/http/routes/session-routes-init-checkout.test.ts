@@ -70,6 +70,8 @@ beforeEach(async () => {
   // buffered work the generator gate is a no-op, so no provider is started.
   const sessionManager = {
     getSession: (id: number) => activeSessions.get(id),
+    // Per-project modes (#1468): no project here picks one.
+    setSessionMode: () => false,
     initializeSession: (id: number, prompt: string, promptNumber: number, project: string) => {
       // As SessionManager does: a live session is returned as the same object, with the new turn on it.
       const cached = activeSessions.get(id);
@@ -93,7 +95,7 @@ beforeEach(async () => {
   };
   const routes = new SessionRoutes(
     sessionManager as any,
-    { getSessionStore: () => store, getCloudSync: () => null, getChromaSync: () => null } as any,
+    { getSessionStore: () => store, getCloudSync: () => null } as any,
     {} as any,
     {} as any,
     {} as any,

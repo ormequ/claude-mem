@@ -20,7 +20,7 @@ After rebasing or merging upstream:
    session-init. Seen 2026-10-12 during this very merge.
 2. Run `bun run typecheck`.
 3. Run the fork-focused tests:
-   `bun test tests/telemetry/consent.test.ts tests/integration/skill-selection.test.ts tests/integration/opencode-installer.test.ts tests/install-non-tty.test.ts tests/services/sqlite/observations-by-file-merged-scoping.test.ts tests/hooks/file-context.test.ts tests/hooks/file-context-ranking.test.ts tests/hooks/file-staleness.test.ts tests/services/infrastructure/ tests/shared/smart-tools.test.ts tests/services/sync/chroma-mcp-manager-singleton.test.ts tests/sdk/parser-type-fallback.test.ts tests/npx-cli/fork-no-cmem-account.test.ts tests/npx-cli/prune-cache.test.ts tests/integration/t3code-installer.test.ts tests/setup-runtime.test.ts`.
+   `bun test tests/telemetry/consent.test.ts tests/integration/skill-selection.test.ts tests/integration/opencode-installer.test.ts tests/install-non-tty.test.ts tests/services/sqlite/observations-by-file-merged-scoping.test.ts tests/hooks/file-context.test.ts tests/hooks/file-context-ranking.test.ts tests/hooks/file-staleness.test.ts tests/services/infrastructure/ tests/shared/smart-tools.test.ts tests/sdk/parser-type-fallback.test.ts tests/npx-cli/fork-no-cmem-account.test.ts tests/npx-cli/prune-cache.test.ts tests/integration/t3code-installer.test.ts tests/setup-runtime.test.ts`.
    Run them with the sandbox disabled — it denies reads of `./node_modules`,
    so every test that imports a real dependency dies at module resolution
    ("Cannot find module '@modelcontextprotocol/sdk/…'") and reads as a code

@@ -94,7 +94,7 @@ describe('DataRoutes cross-harness hydration (platform_source ignored on reads)'
     store = new SessionStore(':memory:');
     routes = new DataRoutes(
       {} as any,
-      { getSessionStore: () => store, getChromaSync: () => null } as any,
+      { getSessionStore: () => store } as any,
       {} as any,
       {} as any,
       {} as any,
