@@ -10,7 +10,7 @@
 // advertises ("re-runs hourly in the worker … so a branch merged between
 // restarts was invisible to project-scoped queries") only ever fired by the
 // lottery of a queue row happening to exist at the exact tick instant.
-// Measured 2026-07-16: a manual `adopt` left 384 Chroma docs unpatched, and
+// Measured 2026-07-16: a manual `adopt` found 384 unpatched rows, and
 // the next tick logged nothing at all because the queue had drained.
 //
 // The registry stores RAW cwds rather than resolved repo roots on purpose:

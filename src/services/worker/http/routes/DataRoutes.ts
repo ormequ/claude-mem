@@ -4,7 +4,6 @@ import { z } from 'zod';
 import path from 'path';
 import { readFileSync, statSync, existsSync } from 'fs';
 import { logger } from '../../../../utils/logger.js';
-import { logChromaWriteFailure } from '../../search/errors.js';
 import { getPackageRoot, paths } from '../../../../shared/paths.js';
 import { getWorkerPort } from '../../../../shared/worker-utils.js';
 import { PaginationHelper } from '../../PaginationHelper.js';
@@ -17,6 +16,7 @@ import { validateBody } from '../middleware/validateBody.js';
 import { requireLocalhost } from '../middleware.js';
 import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import { mergeProjectInto } from '../../../infrastructure/ProjectMerge.js';
+import { REJECTED_PARENT_REASON, promptHasRejectedParent, rejectedParentSessions } from '../../../../shared/import-session-rejections.js';
 import { normalizePlatformSource } from '../../../../shared/platform-source.js';
 import { getObservationsByFilePath } from '../../../sqlite/observations/get.js';
 import { bumpRelevanceCount } from '../../../sqlite/observations/relevance.js';
@@ -33,12 +33,11 @@ import { resolveDateBound } from '../../../../shared/date-bounds.js';
 import { AppError } from '../../../server/ErrorHandler.js';
 import { listingOffsetCapMessage, capListingPage } from '../../../../shared/listing-offset-cap.js';
 import { parseStringListField } from '../../../sync/string-list-field.js';
+import type { DocKind } from '../../../vector/doc-kind.js';
 import { projectReadKeysFor } from '../../search/project-where-filter.js';
-import { scheduleChromaRowCleanup, type IndexedRowKind } from '../../../sync/chroma-row-cleanup.js';
+import { readTranscriptSegment } from '../../transcript-segment.js';
 import { eraseDeliverableReviews } from '../../../work-view/automatic-deliverable-reviews.js';
 import { withObservationMedia } from '../../../media/feed.js';
-import type { StoredSummary, StoredUserPrompt } from '../../../sync/ChromaSync.js';
-import { ChromaSyncState, type DocKind } from '../../../sync/ChromaSyncState.js';
 
 // The MCP get_observations schema advertises `number | string` ids, so array
 // elements may arrive as numeric strings; non-numeric strings stay invalid.
@@ -102,6 +101,18 @@ const promptsBatchSchema = z.object({
   platform_source: z.string().optional(),
 }).passthrough();
 
+// Layer 3 of progressive disclosure: the conversation behind one observation.
+// One observation id per call; `query` narrows the answer to the chunks of that
+// turn that mention it.
+const transcriptSegmentSchema = z.object({
+  observation_id: z.coerce.number().int().positive(),
+  query: z.string().max(500).optional(),
+  project: z.string().optional(),
+  projects: stringArrayLike.optional(),
+  platformSource: z.string().optional(),
+  platform_source: z.string().optional(),
+}).passthrough();
+
 const sdkSessionsBatchSchema = z.object({
   memorySessionIds: stringArrayLike,
   promptIds: z.array(z.number().int().positive().safe()).optional(),
@@ -144,8 +155,7 @@ const toolUsesBatchSchema = z.object({
 // The cloud/export shape (CloudSync `toCloud`) carries columns that are stored
 // locally as JSON strings — facts, concepts, files_read/modified, metadata — as
 // arrays or objects. Re-stringify them at the boundary so downstream consumers
-// (the SQLite binding layer and the ChromaDB `JSON.parse` path alike) receive
-// their canonical JSON-string shape. Object metadata otherwise fails the store's
+// receive their canonical JSON-string shape. Object metadata otherwise fails the store's
 // string-column validation, rejecting an otherwise valid cloud observation.
 const OBSERVATION_JSON_FIELDS = ['facts', 'concepts', 'files_read', 'files_modified', 'metadata'] as const;
 const SUMMARY_JSON_FIELDS = ['files_read', 'files_edited'] as const;
@@ -259,6 +269,7 @@ export class DataRoutes extends BaseRouteHandler {
     app.post('/api/sdk-sessions/batch', validateBody(sdkSessionsBatchSchema), this.handleGetSdkSessionsByIds.bind(this));
     app.get('/api/tool-uses', this.handleListToolUses.bind(this));
     app.post('/api/tool-uses/batch', validateBody(toolUsesBatchSchema), this.handleGetToolUsesByIds.bind(this));
+    app.post('/api/transcript/segment', validateBody(transcriptSegmentSchema), this.handleGetTranscriptSegment.bind(this));
     app.get('/api/prompt/:id', this.handleGetPromptById.bind(this));
     app.post('/api/prompts/batch', validateBody(promptsBatchSchema), this.handleGetPromptsByIds.bind(this));
     app.delete('/api/observation/:id', this.handleDeleteObservation.bind(this));
@@ -475,6 +486,25 @@ export class DataRoutes extends BaseRouteHandler {
     res.json(store.getToolUsesByIds(ids, { limit, project, ...(readKeys.length ? { projects: readKeys } : {}), contentSessionId }));
   });
 
+  /**
+   * The words of the turn that produced one observation, kept on this device
+   * (transcript-segments.ts). The observation is looked up with the caller's
+   * project scope first, so a caller sees the conversation behind only the
+   * observations it may read.
+   */
+  private handleGetTranscriptSegment = this.wrapHandler((req: Request, res: Response): void => {
+    const { observation_id, query, project, projects } = req.body as z.infer<typeof transcriptSegmentSchema>;
+    const store = this.dbManager.getSessionStore();
+    const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+    const readKeys = projectReadKeysFor(store, project, projects);
+    const [observation] = store.getObservationsByIds([observation_id], { limit: 1, project, projects: readKeys, platformSource });
+    if (!observation) {
+      this.notFound(res, `Observation #${observation_id} not found`);
+      return;
+    }
+    res.json(readTranscriptSegment(store.db, observation, query));
+  });
+
   private handleGetSessionById = this.wrapHandler((req: Request, res: Response): void => {
     const id = this.parseIntParam(req, res, 'id');
     if (id === null) return;
@@ -571,33 +601,11 @@ export class DataRoutes extends BaseRouteHandler {
     return null;
   }
 
-  private chromaCleanupTail: Promise<void> = Promise.resolve();
-
-  /**
-   * Rows are committed gone — drop their fragments from the vector index too
-   * (#4805). Backfill only walks SQLite rows, so nothing else would reclaim
-   * them. Best-effort and in the background: rows are cleaned one at a time so
-   * a large session delete doesn't flood chroma-mcp, and a Chroma failure is
-   * logged per row and never blocks or undoes the delete.
-   *
-   * The cleanups also serialize process-wide (#5495): a delete burst used to
-   * start one unawaited loop per request, and thousands of concurrent
-   * `chroma_get_documents` reads piled up on chroma-mcp's single stdio
-   * channel — live sync, health checks and search all waited behind them for
-   * hours. Each request still returns immediately; the cleanups themselves
-   * take turns on one tail, so exactly one batch is ever in flight.
-   */
-  private scheduleChromaRowCleanup(rows: ReadonlyArray<{ kind: IndexedRowKind; id: string }>): void {
-    const chromaSync = this.dbManager.getChromaSync();
-    if (!chromaSync || rows.length === 0) return;
-    this.chromaCleanupTail = scheduleChromaRowCleanup(chromaSync, rows);
-  }
-
   /** Production deletion surface: safety check and row delete for a single content row. */
   private deleteSyncedContent(
     req: Request,
     res: Response,
-    kind: IndexedRowKind,
+    kind: DocKind,
     table: 'observations' | 'session_summaries' | 'user_prompts',
   ): void {
     let originLocalId: string;
@@ -627,7 +635,6 @@ export class DataRoutes extends BaseRouteHandler {
 
     const entityRev = this.commitRowDelete(cloudSync, store, kind, table, originLocalId);
 
-    this.scheduleChromaRowCleanup([{ kind, id: originLocalId }]);
     emitContextInvalidation('all', `delete-${kind}`, 'removal');
 
     // Only after the delete committed: open viewer tabs drop the row live.
@@ -667,7 +674,9 @@ export class DataRoutes extends BaseRouteHandler {
         port: getWorkerPort()
       },
       database: {
-        path: dbPath,
+        // Not the absolute path: /api/stats is reachable by any caller that
+        // can reach the worker, and an OS path (home dir, username) is
+        // deployment detail no consumer reads - only size and counts.
         size: dbSize,
         observations: totalObservations.count,
         sessions: totalSessions.count,
@@ -773,7 +782,7 @@ export class DataRoutes extends BaseRouteHandler {
         return;
       }
 
-      type ChildRow = { kind: IndexedRowKind; table: 'observations' | 'session_summaries' | 'user_prompts'; id: string };
+      type ChildRow = { kind: DocKind; table: 'observations' | 'session_summaries' | 'user_prompts'; id: string };
       const childRows: ChildRow[] = [];
 
       if (sessionRow.memory_session_id) {
@@ -834,11 +843,10 @@ export class DataRoutes extends BaseRouteHandler {
       `).run(contentSessionId, platformSource);
       store.markSessionDeleted(platformSource, contentSessionId, sessionRow.memory_session_id);
       store.db.prepare(`DELETE FROM sdk_sessions WHERE id = ?`).run(sessionRow.id);
-      return { childRows, deletedCounts, deliverableReferencesRemoved: deliverableReferencesRemoved.n };
+      return { deletedCounts, deliverableReferencesRemoved: deliverableReferencesRemoved.n };
     }).immediate();
     if (!deleted) return;
     emitContextInvalidation('all', 'delete-session', 'removal');
-    this.scheduleChromaRowCleanup(deleted.childRows);
 
     // Only after the delete committed: open viewer tabs drop the session live.
     this.sseBroadcaster.broadcast({ type: 'session_deleted', platformSource, contentSessionId });
@@ -910,12 +918,7 @@ export class DataRoutes extends BaseRouteHandler {
     return { offset, limit, project, contentSessionId };
   }
 
-  /**
-   * `claude-mem project merge <from> <into>` runs here so its Chroma patch can
-   * land: this process holds the Chroma writer lock, and a merge run in the CLI
-   * process was refused by it (gate P2-4). The merge re-keys memory on every
-   * synced device, so other localhost pages may not trigger it.
-   */
+  /** A merge re-keys memory on synced devices, so only the local origin may trigger it. */
   private handleProjectMerge = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     if (isForeignLoopbackBrowserWrite(req)) {
       res.status(403).json({ error: 'Project merges from a different localhost origin are not allowed' });
@@ -949,24 +952,7 @@ export class DataRoutes extends BaseRouteHandler {
     };
 
     const store = this.dbManager.getSessionStore();
-    const chromaSync = this.dbManager.getChromaSync();
-    const chromaJobs: Array<() => Promise<void>> = [];
-    const pending = new Map<string, Record<DocKind, number[]>>();
-    const notePending = (project: string, kind: DocKind, id: number): void => {
-      let ids = pending.get(project);
-      if (!ids) {
-        ids = { observations: [], summaries: [], prompts: [] };
-        pending.set(project, ids);
-      }
-      ids[kind].push(id);
-    };
-    const importedSummaryIds: number[] = [];
-    const importedPrompts: Array<{ id: number; platformSource: string }> = [];
     const importedMemorySessionIds = new Map<string, string>();
-    const remapImportedMemorySession = <T extends { memory_session_id: string }>(row: T): T => {
-      const memorySessionId = importedMemorySessionIds.get(row.memory_session_id);
-      return memorySessionId === undefined ? row : { ...row, memory_session_id: memorySessionId };
-    };
     const sessionContextByKey = new Map<string, { id: number; platformSource: string }>();
     const sessionContextsByContentId = new Map<string, Array<{ id: number; platformSource: string }>>();
     const sessionContextKey = (platformSource: string, contentSessionId: string): string =>
@@ -1025,93 +1011,41 @@ export class DataRoutes extends BaseRouteHandler {
       }
     });
 
+    const rejectedParents = rejectedParentSessions(sessions, rejected.sessions, memorySessionId =>
+      store.db.query('SELECT content_session_id FROM sdk_sessions WHERE memory_session_id = ?')
+        .get(memorySessionId) as { content_session_id: string } | null,
+      (contentSessionId, platformSource) => platformSource === undefined
+        ? store.db.query('SELECT 1 FROM sdk_sessions WHERE content_session_id = ? LIMIT 1').get(contentSessionId) !== null
+        : store.findSessionDbIdByContentSessionId(contentSessionId, platformSource) !== null);
+    const remapImportedMemorySession = <T extends { memory_session_id: string }>(row: T): T => {
+      if (rejectedParents.memorySessionIds.has(row.memory_session_id)) throw new Error(REJECTED_PARENT_REASON);
+      const memorySessionId = importedMemorySessionIds.get(row.memory_session_id);
+      return memorySessionId === undefined ? row : { ...row, memory_session_id: memorySessionId };
+    };
+
     importEachRow('summaries', summaries, (summary) => {
       const result = store.importSessionSummary(remapImportedMemorySession(summary));
       if (result.imported) {
         stats.summariesImported++;
-        importedSummaryIds.push(result.id);
       } else {
         stats.summariesSkipped++;
       }
     });
 
-    const importedObservations: Array<{ id: number; obs: any }> = [];
     if (Array.isArray(observations)) {
       importEachRow('observations', observations, (obs) => {
         const observation = remapImportedMemorySession(obs);
         const result = store.importObservation(observation);
         if (result.imported) {
           stats.observationsImported++;
-          importedObservations.push({ id: result.id, obs: observation });
         } else {
           stats.observationsSkipped++;
         }
       });
-
-      if (chromaSync && importedObservations.length > 0) {
-        const safeParseJson = (val: string | null): string[] => {
-          if (!val) return [];
-          try { return JSON.parse(val); } catch { return []; }
-        };
-
-        const syncOne = async ({ id, obs }: { id: number; obs: any }, project: string) => {
-          // Index the canonical string columns SQLite actually saved, including
-          // accepted numeric/boolean legacy values coerced by its TEXT affinity.
-          const lists = store.db.prepare('SELECT text, facts, concepts FROM observations WHERE id = ?')
-            .get(id) as { text: string | null; facts: string | null; concepts: string | null } | undefined;
-          if (!lists) return;
-          const sourceRow = store.db.prepare(`
-            SELECT COALESCE(NULLIF(platform_source, ''), 'claude') as platform_source
-            FROM sdk_sessions
-            WHERE memory_session_id = ?
-            LIMIT 1
-          `).get(obs.memory_session_id) as { platform_source?: string } | undefined;
-          const platformSource = typeof obs.platform_source === 'string'
-            ? normalizePlatformSource(obs.platform_source)
-            : normalizePlatformSource(sourceRow?.platform_source);
-          const parsedObs = {
-            text: lists.text,
-            type: obs.type || 'discovery',
-            title: obs.title || null,
-            subtitle: obs.subtitle || null,
-            facts: parseStringListField(lists.facts, 'facts', id),
-            narrative: obs.narrative || null,
-            concepts: parseStringListField(lists.concepts, 'concepts', id),
-            files_read: safeParseJson(obs.files_read),
-            files_modified: safeParseJson(obs.files_modified),
-            // Keep the merge target so target-scoped semantic search finds the row.
-            merged_into_project: typeof obs.merged_into_project === 'string' && obs.merged_into_project
-              ? obs.merged_into_project : null,
-          };
-
-          await chromaSync.syncObservation(
-            id,
-            obs.memory_session_id,
-            project,
-            parsedObs,
-            obs.prompt_number || 0,
-            obs.created_at_epoch,
-            platformSource
-          ).catch(err => {
-            logChromaWriteFailure('CHROMA', 'Import ChromaDB sync failed', { id }, err);
-          });
-        };
-
-        for (const row of importedObservations) {
-          let project = row.obs.project;
-          if (typeof project !== 'string') {
-            // For legacy scalars, use SQLite's TEXT value for both the checkpoint and the write.
-            const saved = store.db.query('SELECT project FROM observations WHERE id = ?').get(row.id) as { project: string } | null;
-            if (!saved) continue;
-            project = saved.project;
-          }
-          notePending(project, 'observations', row.id);
-          chromaJobs.push(() => syncOne(row, project));
-        }
-      }
     }
 
     importEachRow('prompts', prompts, (prompt) => {
+      if (promptHasRejectedParent(prompt, rejectedParents.contentSessionPlatforms)) throw new Error(REJECTED_PARENT_REASON);
       let promptToImport = prompt;
       if (prompt && typeof prompt === 'object' && !Array.isArray(prompt)) {
         const promptRecord = prompt as Record<string, unknown>;
@@ -1149,70 +1083,10 @@ export class DataRoutes extends BaseRouteHandler {
       const result = store.importUserPrompt(promptToImport as any);
       if (result.imported) {
         stats.promptsImported++;
-        importedPrompts.push({ id: result.id, platformSource: normalizePlatformSource(promptToImport.platform_source) });
       } else {
         stats.promptsSkipped++;
       }
     });
-
-    if (chromaSync) {
-      // Read committed SQLite values, including TEXT affinity and the local
-      // session chosen during restore. Exported row/session IDs are not local IDs.
-      const loadSummary = (id: number): StoredSummary | undefined => store.db.query(`
-        SELECT ss.*, COALESCE(ss.prompt_number, 0) AS prompt_number,
-          COALESCE(NULLIF(s.platform_source, ''), 'claude') AS platform_source
-        FROM session_summaries ss LEFT JOIN sdk_sessions s ON s.memory_session_id = ss.memory_session_id
-        WHERE ss.id = ?
-      `).get(id) as StoredSummary | undefined;
-      const loadPrompt = (id: number, platformSource: string): StoredUserPrompt | undefined => store.db.query(`
-        SELECT up.*, COALESCE(s.memory_session_id, up.content_session_id) AS memory_session_id,
-          COALESCE(s.project, 'unknown') AS project,
-          COALESCE(NULLIF(s.platform_source, ''), ?) AS platform_source
-        FROM user_prompts up LEFT JOIN sdk_sessions s ON s.id = up.session_db_id
-        WHERE up.id = ?
-      `).get(platformSource, id) as StoredUserPrompt | undefined;
-
-      for (const id of importedSummaryIds) {
-        const row = loadSummary(id);
-        if (!row) continue;
-        notePending(row.project, 'summaries', id);
-        chromaJobs.push(async () => {
-          const current = loadSummary(id);
-          if (!current) return;
-          await chromaSync.syncSummary(id, current.memory_session_id, current.project, current,
-            current.prompt_number, current.created_at_epoch, normalizePlatformSource(current.platform_source), false,
-            () => { const row = loadSummary(id); return row && { row, replaceExisting: false }; }
-          ).catch(err => logChromaWriteFailure('CHROMA', 'Imported summary ChromaDB sync failed', { id }, err));
-        });
-      }
-      for (const { id, platformSource } of importedPrompts) {
-        const row = loadPrompt(id, platformSource);
-        if (!row) continue;
-        notePending(row.project, 'prompts', id);
-        chromaJobs.push(async () => {
-          const current = loadPrompt(id, platformSource);
-          if (!current) return;
-          await chromaSync.syncUserPrompt(id, current.memory_session_id, current.project, current.prompt_text,
-            current.prompt_number, current.created_at_epoch, current.platform_source,
-            () => loadPrompt(id, platformSource)
-          ).catch(err => logChromaWriteFailure('CHROMA', 'Imported prompt ChromaDB sync failed', { id }, err));
-        });
-      }
-      // A later write can advance the watermark before a queued job starts.
-      // Persist the accepted IDs by project and kind before dispatching any jobs.
-      for (const [project, ids] of pending) {
-        if (ids.observations.length) ChromaSyncState.markPending(project, 'observations', ids.observations);
-        if (ids.summaries.length) ChromaSyncState.markPending(project, 'summaries', ids.summaries);
-        if (ids.prompts.length) ChromaSyncState.markPending(project, 'prompts', ids.prompts);
-      }
-      // Share the observation import's existing bound across all three kinds.
-      const CHROMA_SYNC_CONCURRENCY = 8;
-      void (async () => {
-        for (let i = 0; i < chromaJobs.length; i += CHROMA_SYNC_CONCURRENCY) {
-          await Promise.all(chromaJobs.slice(i, i + CHROMA_SYNC_CONCURRENCY).map(job => job()));
-        }
-      })().catch(err => logger.error('CHROMA', 'Import ChromaDB batch sync failed', {}, err as Error));
-    }
 
     const rejectedCounts = {
       sessionsRejected: rejected.sessions.length,
@@ -1235,6 +1109,9 @@ export class DataRoutes extends BaseRouteHandler {
       sessionIdentities: {
         memorySessionIds: [...importedMemorySessionIds],
         contentSessionIds: [...sessionContextsByContentId],
+        rejectedMemorySessionIds: [...rejectedParents.memorySessionIds],
+        rejectedContentSessionIds: [...rejectedParents.contentSessionPlatforms]
+          .map(([contentSessionId, platforms]) => [contentSessionId, [...platforms]]),
       },
     });
   });

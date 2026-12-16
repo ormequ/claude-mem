@@ -6,8 +6,8 @@ import { logger } from '../../utils/logger.js';
 import { historyContentId, isHistoryMemorySessionOf } from '../history-import/content-id.js';
 import type { ProjectKeySource } from '../../utils/project-name.js';
 import type { ProjectExclusionCatalog } from '../../shared/project-list.js';
-import { projectReadKeys, projectScopeSql, scopedProjects } from './project-read-keys.js';
-import { searchProjectScopeSql, type SearchProjectScope } from './search-project-scope.js';
+import { foldSqliteProjectKey, projectReadKeys, projectScopeSql, scopedProjects } from './project-read-keys.js';
+import { promptSearchProjectScopeSql, searchProjectScopeSql, type SearchProjectScope } from './search-project-scope.js';
 import { VISIBLE_USER_PROMPT_SQL } from './user-prompt-visibility.js';
 import { projectToolErrorQualification, toolErrorMetadataSqlPredicate } from '../../shared/tool-error-qualification.js';
 import {
@@ -61,7 +61,7 @@ import {
 } from './dedup-store.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource, sortPlatformSources } from '../../shared/platform-source.js';
 import { isSubagentEvent } from '../../shared/subagent-predicate.js';
-import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
+import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord, getMainThreadPromptHistory, type ThreadPromptHistory } from './prompts/get.js';
 import { normalizeStoredPromptText, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
 import { sessionFirstPrompt } from '../../shared/session-first-prompt.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
@@ -80,6 +80,10 @@ import {
 } from '../sync/CanonicalContent.js';
 import { CONCEPT_ARRAY_JSON_SQL } from './concept-array-sql.js';
 import { asMs } from '../telemetry/common.js';
+import { createSearchVectorsSchema } from './search-vectors.js';
+import { createTranscriptSegmentsSchema } from './transcript-segments.js';
+import type { DocKind } from '../vector/doc-kind.js';
+import { branchScopeSql, type BranchScope } from '../git/branch-visibility.js';
 
 // A Telegram send normally completes in seconds. A five-minute lease absorbs
 // a slow request while allowing a later SessionEnd delivery to recover work
@@ -202,6 +206,7 @@ export interface SessionStoreOptions {
    * the flag.
    */
   syncOpsEnabled?: boolean;
+  onSearchDocumentSaved?: (kind: DocKind, id: number) => void;
 }
 
 interface SdkSessionDetailRow {
@@ -220,6 +225,8 @@ interface SdkSessionDetailRow {
 export interface SessionCatalogRow {
   content_session_id: string;
   project: string;
+  /** Requested project when a whole-project merge brought this session into the page. */
+  merged_into_project?: string;
   platform_source: string;
   custom_title: string | null;
   /**
@@ -296,6 +303,7 @@ export function splitTurnDiscoveryTokens(turnTokens: number, rowCount: number): 
 export class SessionStore {
   public db: Database;
   private readonly syncOpsEnabled: boolean;
+  private readonly onSearchDocumentSaved?: SessionStoreOptions['onSearchDocumentSaved'];
   /** See cachedStatement. Keyed by SQL text; only fixed SQL ever goes in. */
   private readonly statementCache = new Map<string, Statement>();
   /** This device's sync id; native work-state rows fold as its writes (setLocalSyncDeviceId). */
@@ -303,6 +311,7 @@ export class SessionStore {
 
   constructor(dbPathOrDb: string | Database = DB_PATH, options: SessionStoreOptions = {}) {
     this.syncOpsEnabled = options.syncOpsEnabled ?? true;
+    this.onSearchDocumentSaved = options.onSearchDocumentSaved;
     if (dbPathOrDb instanceof Database) {
       this.db = dbPathOrDb;
     } else {
@@ -391,9 +400,32 @@ export class SessionStore {
     this.ensureHistoryReplayReceiptsTable();
     this.ensurePrivatePromptTurnsTable();
     this.ensureHistoryReplayProjects();
+    this.ensureBranchScopeColumns();
     ensureMediaSchema(this.db);
     ensureObserverUsageSchema(this.db, Date.now());
+    this.ensureSearchVectors();
+    this.ensureTranscriptSegments();
     this.ensureHumanUserPromptsView();
+  }
+
+  /** Layer 3 transcript storage (transcript-segments.ts). Additive like the
+   *  search vectors: no schema_versions stamp, so a rollback still opens. */
+  private ensureTranscriptSegments(): void {
+    this.db.transaction(() => {
+      createTranscriptSegmentsSchema(this.db);
+    }).immediate();
+  }
+
+  /** Additive per-document vector tables and triggers for local search by meaning.
+   *  Intentionally does not bump schema_versions so rolling back to an older
+   *  worker keeps opening the database without a downgrade refusal; older
+   *  workers ignore these tables while the triggers keep them invalidated. */
+  private ensureSearchVectors(): void {
+    this.db.transaction(() => {
+      createSearchVectorsSchema(this.db);
+      // It reads before it writes. Another process committing in between would fail a
+      // deferred transaction at once, without the busy wait.
+    }).immediate();
   }
 
   /**
@@ -424,16 +456,16 @@ export class SessionStore {
       // proof of the former name; such a group stays unbound and is verified on import.
       const rows = this.db.query<{
         provider: string; conversation_id: string; project_id: string; project: string; memory_session_id: string | null;
-      }, []>(`SELECT o.metadata ->> '$.importSource.provider' AS provider,
-               o.metadata ->> '$.importSource.conversationId' AS conversation_id,
-               o.metadata ->> '$.importSource.projectId' AS project_id,
+      }, []>(`SELECT json_extract(o.metadata, '$.importSource.provider') AS provider,
+               json_extract(o.metadata, '$.importSource.conversationId') AS conversation_id,
+               json_extract(o.metadata, '$.importSource.projectId') AS project_id,
                o.project, o.memory_session_id
         FROM history_replay_receipts r
         JOIN json_each(r.observation_ids) ids
         JOIN observations o ON o.id = ids.value
-        WHERE CASE WHEN json_valid(o.metadata) THEN o.metadata ->> '$.sourceFingerprint' END = 'history:' || r.source_key
-          AND o.metadata ->> '$.importSource.provider' IN ('claude', 'chatgpt')
-          AND o.metadata ->> '$.importSource.projectId' IS NOT NULL`).all();
+        WHERE CASE WHEN json_valid(o.metadata) THEN json_extract(o.metadata, '$.sourceFingerprint') END = 'history:' || r.source_key
+          AND json_extract(o.metadata, '$.importSource.provider') IN ('claude', 'chatgpt')
+          AND json_extract(o.metadata, '$.importSource.projectId') IS NOT NULL`).all();
       const groups = new Map<string, { key: [string, string, string]; names: Set<string | null> }>();
       for (const row of rows) {
         const key: [string, string, string] = [row.provider, row.conversation_id, row.project_id];
@@ -456,7 +488,7 @@ export class SessionStore {
   /**
    * v77: the numbering anchor for a fully-private turn. A turn whose whole
    * prompt is private saves no `user_prompts` row — every reader of that
-   * table would see it (Cloud Sync's prompt drain, the Chroma backfill,
+   * table would see it (Cloud Sync's prompt drain, local search indexing,
    * /api/prompts, search, My Work) — so without an anchor a tool use during
    * the private turn resolves to the previous public prompt, whose text the
    * privacy validator then reads, and the private turn's tool output reaches
@@ -541,7 +573,7 @@ export class SessionStore {
   private ensureNativePromptIdentity(): void {
     this.db.transaction(() => {
       const columns = this.db.query('PRAGMA table_info(user_prompts)').all() as TableColumnInfo[];
-      for (const column of ['native_prompt_id', 'native_prompt_hash', 'workspace_sync_account']) {
+      for (const column of ['native_prompt_id', 'native_prompt_hash', 'workspace_sync_account', 'submitted_by_agent_id']) {
         if (!columns.some(existing => existing.name === column)) this.db.run(`ALTER TABLE user_prompts ADD COLUMN ${column} TEXT`);
       }
       // A source survives deletion of its local row only as an identity tombstone (never prompt text).
@@ -1564,6 +1596,13 @@ export class SessionStore {
       this.db.transaction(() => {
         this.db.run(newDdl);
         this.db.run(`INSERT INTO observations_new (${columnList}) SELECT ${columnList} FROM observations`);
+        // The copy records only surviving IDs, or zero when the table is empty.
+        this.db.run(`
+          UPDATE sqlite_sequence AS replacement SET seq = previous.seq
+          FROM sqlite_sequence AS previous
+          WHERE replacement.name = 'observations_new' AND previous.name = 'observations'
+            AND replacement.seq < previous.seq
+        `);
         this.db.run('DROP TABLE observations');
         this.db.run('ALTER TABLE observations_new RENAME TO observations');
         for (const sql of dependentSql) this.db.run(sql);
@@ -2747,10 +2786,6 @@ export class SessionStore {
       'CREATE INDEX IF NOT EXISTS idx_observations_merged_into ON observations(merged_into_project)'
     );
 
-    if (!obsCols.some(c => c.name === 'chroma_merge_synced_at')) {
-      this.db.run('ALTER TABLE observations ADD COLUMN chroma_merge_synced_at INTEGER');
-    }
-
     const sumCols = this.db
       .query('PRAGMA table_info(session_summaries)')
       .all() as TableColumnInfo[];
@@ -2760,9 +2795,6 @@ export class SessionStore {
     this.db.run(
       'CREATE INDEX IF NOT EXISTS idx_summaries_merged_into ON session_summaries(merged_into_project)'
     );
-    if (!sumCols.some(c => c.name === 'chroma_merge_synced_at')) {
-      this.db.run('ALTER TABLE session_summaries ADD COLUMN chroma_merge_synced_at INTEGER');
-    }
 
     // Prompts carry no project of their own — they resolve through
     // sdk_sessions.project. Without the same pointer here, adoption moved a
@@ -2791,20 +2823,6 @@ export class SessionStore {
     }
     this.db.run(
       'CREATE INDEX IF NOT EXISTS idx_sdk_sessions_merged_into ON sdk_sessions(merged_into_project)'
-    );
-
-    // Partial indexes for ChromaMergeDrain: rows adopted into a parent project
-    // (merged_into_project set) whose Chroma mirror hasn't been patched yet
-    // (chroma_merge_synced_at NULL). The CLI adopt path can't take the Chroma
-    // writer lock, so it only flags rows here; the worker drains them. See
-    // src/services/sync/ChromaMergeDrain.ts and FORK_NOTES.md.
-    this.db.run(
-      `CREATE INDEX IF NOT EXISTS idx_observations_merge_unsynced ON observations(id)
-         WHERE merged_into_project IS NOT NULL AND chroma_merge_synced_at IS NULL`
-    );
-    this.db.run(
-      `CREATE INDEX IF NOT EXISTS idx_summaries_merge_unsynced ON session_summaries(id)
-         WHERE merged_into_project IS NOT NULL AND chroma_merge_synced_at IS NULL`
     );
   }
 
@@ -2856,6 +2874,30 @@ export class SessionStore {
     }
 
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(59, new Date().toISOString());
+  }
+
+  // v81 — branch-scoped memory (#1246, #2038): the checkout branch and HEAD
+  // commit each observation and summary was made on. Reads show a row only
+  // when its commit is in the current branch's history; NULL (older rows,
+  // non-git folders, rows synced from other devices) stays visible everywhere.
+  // Local-only like sdk_sessions.cwd: the sync payloads list their columns
+  // explicitly, so neither column leaves this device. Runs late in the
+  // constructor so no fixed-column table rebuild can drop it.
+  private ensureBranchScopeColumns(): void {
+    for (const table of ['observations', 'session_summaries'] as const) {
+      const cols = this.db.query(`PRAGMA table_info(${table})`).all() as TableColumnInfo[];
+      if (!cols.some(c => c.name === 'branch')) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN branch TEXT`);
+      }
+      if (!cols.some(c => c.name === 'commit_sha')) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN commit_sha TEXT`);
+      }
+    }
+    // Reads list the distinct commits per project; partial so unstamped rows cost nothing.
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_observations_project_commit ON observations(project, commit_sha) WHERE commit_sha IS NOT NULL');
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_session_summaries_project_commit ON session_summaries(project, commit_sha) WHERE commit_sha IS NOT NULL');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(81, new Date().toISOString());
   }
 
   // v53 — sdk_sessions.cwd. Worktree adoption discovers repos from this;
@@ -3461,7 +3503,7 @@ export class SessionStore {
   /**
    * Every stored key a read of `projects` has to match: their stored spellings
    * (#3531) and the projects merged into them, one hop (gate P2-4). Search
-   * hands these to Chroma, which compares metadata exactly, and to SQLite.
+   * uses these keys when filtering SQLite rows.
    */
   getProjectReadKeys(projects: string[]): string[] {
     return projectReadKeys(this.db, projects);
@@ -3538,11 +3580,14 @@ export class SessionStore {
       ...(includeCheckoutPaths && {
         checkoutPathsByProject: Object.fromEntries([...checkoutPaths].map(([key, paths]) => [key, [...paths]])),
         // A single adopted observation or summary is enough to read its source through the target.
+        // DISTINCT in each arm: the UNION merge sorts each arm's output, so
+        // reduce it to distinct (source, target) pairs first instead of
+        // sorting one row per merged observation or summary.
         projectMerges: this.db.query<ProjectExclusionCatalog['projectMerges'][number], []>(`
-          SELECT project AS source, merged_into_project AS target FROM observations
+          SELECT DISTINCT project AS source, merged_into_project AS target FROM observations
           WHERE merged_into_project COLLATE NOCASE IS NOT NULL
           UNION
-          SELECT project, merged_into_project FROM session_summaries
+          SELECT DISTINCT project, merged_into_project FROM session_summaries
           WHERE merged_into_project COLLATE NOCASE IS NOT NULL
         `).all(),
       }),
@@ -3566,7 +3611,7 @@ export class SessionStore {
   ): { sessions: SessionCatalogRow[]; hasMore: boolean } {
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? SESSION_CATALOG_DEFAULT_LIMIT), 1), SESSION_CATALOG_MAX_LIMIT);
     const offset = Math.max(Math.trunc(options.offset ?? 0), 0);
-    let query = `
+    const query = `
       SELECT
         s.content_session_id,
         s.project,
@@ -3607,20 +3652,31 @@ export class SessionStore {
     `;
     const params: SQLQueryBindings[] = [OBSERVER_SESSIONS_PROJECT];
 
-    if (options.project) {
-      query += ' AND s.project COLLATE NOCASE = ?';
-      params.push(options.project);
-    }
+    let platformClause = '';
     if (options.platformSource) {
-      query += ` AND COALESCE(s.platform_source, '${DEFAULT_PLATFORM_SOURCE}') = ?`;
+      platformClause = ` AND COALESCE(s.platform_source, '${DEFAULT_PLATFORM_SOURCE}') = ?`;
       params.push(normalizePlatformSource(options.platformSource));
     }
 
+    const project = options.project;
+    const readPage = (): SessionCatalogRow[] => {
+      // Match whole merges on the same snapshot as the page. A NOCASE read
+      // omits the spelling scan so a single project still reads in index order.
+      const projectKeys = project ? projectReadKeys(this.db, [project], { includeStoredSpellings: false }) : [];
+      const scope = project ? projectScopeSql('s', projectKeys.length ? projectKeys : [project], { includeMerged: false }) : null;
+      const rows = this.db.prepare(`${query}${platformClause}${scope ? ` AND ${scope.sql}` : ''}
+        ORDER BY s.started_at_epoch DESC, s.id DESC LIMIT ? OFFSET ?
+      `).all(...params, ...(scope?.params ?? []), limit + 1, offset) as SessionCatalogRow[];
+      if (project && projectKeys.length > 1) {
+        const requested = foldSqliteProjectKey(project);
+        for (const row of rows) {
+          if (foldSqliteProjectKey(row.project) !== requested) row.merged_into_project = project;
+        }
+      }
+      return rows;
+    };
     // One row past the page tells whether older sessions follow it.
-    query += ' ORDER BY s.started_at_epoch DESC, s.id DESC LIMIT ? OFFSET ?';
-    params.push(limit + 1, offset);
-
-    const rows = this.db.prepare(query).all(...params) as SessionCatalogRow[];
+    const rows = project ? this.db.transaction(readPage)() : readPage();
     return {
       sessions: rows.slice(0, limit).map(row => ({ ...row, first_prompt: sessionFirstPrompt(row.first_prompt) })),
       hasMore: rows.length > limit,
@@ -4241,6 +4297,12 @@ export class SessionStore {
     return row?.at ?? null;
   }
 
+  /** What the main thread of one host's session was asked, or null when that host has no such session. */
+  getMainThreadPrompts(contentSessionId: string, platformSource: string): ThreadPromptHistory | null {
+    const sessionDbId = this.resolvePromptSessionDbId(contentSessionId, undefined, platformSource);
+    return sessionDbId === null ? null : getMainThreadPromptHistory(this.db, sessionDbId);
+  }
+
   getLatestPromptTextFromUserPrompts(contentSessionId: string, sessionDbId?: number): string | null {
     const resolvedSessionDbId = this.resolvePromptSessionDbId(contentSessionId, sessionDbId);
     const whereClause = resolvedSessionDbId !== null ? 'session_db_id = ?' : 'content_session_id = ?';
@@ -4441,14 +4503,15 @@ export class SessionStore {
   /** Notify only at an owned commit boundary. A caller already inside a
    * transaction must announce its whole committed operation after it returns;
    * publishing here could otherwise expose a prompt that later rolls back. */
-  private promptCommitted(reason: string, sessionDbId: number | null): void {
+  private promptCommitted(reason: string, sessionDbId: number | null, id: number): void {
     if (this.db.inTransaction) return;
+    this.notifySearchDocumentSaved('prompt', id);
     const session = sessionDbId === null ? null : this.db.prepare('SELECT project FROM sdk_sessions WHERE id = ?')
       .get(sessionDbId) as { project: string } | null;
     emitContextInvalidation(session ? { projects: [session.project] } : 'all', reason, 'additive', { kinds: ['prompt'] });
   }
 
-  saveUserPrompt(contentSessionId: string, promptNumber: number, promptText: string, sessionDbId?: number, nativePromptId?: string, nativePromptHash?: string, createdAtEpoch?: number): number {
+  saveUserPrompt(contentSessionId: string, promptNumber: number, promptText: string, sessionDbId?: number, nativePromptId?: string, nativePromptHash?: string, createdAtEpoch?: number, submittedByAgentId?: string): number {
     const now = new Date(createdAtEpoch ?? Date.now());
     const nowEpoch = now.getTime();
     const storedPromptText = normalizeStoredPromptText(promptText);
@@ -4456,13 +4519,14 @@ export class SessionStore {
 
     const stmt = this.db.prepare(`
       INSERT INTO user_prompts
-      (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch, native_prompt_id, native_prompt_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch, native_prompt_id, native_prompt_hash, submitted_by_agent_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const result = stmt.run(resolvedSessionDbId, contentSessionId, promptNumber, storedPromptText, now.toISOString(), nowEpoch, nativePromptId ?? null, nativePromptHash ?? null);
-    this.promptCommitted('saveUserPrompt', resolvedSessionDbId);
-    return result.lastInsertRowid as number;
+    const result = stmt.run(resolvedSessionDbId, contentSessionId, promptNumber, storedPromptText, now.toISOString(), nowEpoch, nativePromptId ?? null, nativePromptHash ?? null, submittedByAgentId ?? null);
+    const id = Number(result.lastInsertRowid);
+    this.promptCommitted('saveUserPrompt', resolvedSessionDbId, id);
+    return id;
   }
 
   /** The native key claims one prompt atomically, including across worker restarts.
@@ -4493,7 +4557,7 @@ export class SessionStore {
       const id = this.saveUserPrompt(contentSessionId, promptNumber, text, sessionDbId, nativePromptId, promptHash, options.createdAtEpoch);
       return { id, promptNumber, duplicate: false };
     }).immediate();
-    if (!result.duplicate) this.promptCommitted('saveNativeUserPrompt', sessionDbId);
+    if (!result.duplicate) this.promptCommitted('saveNativeUserPrompt', sessionDbId, result.id);
     return result;
   }
 
@@ -4569,8 +4633,10 @@ export class SessionStore {
   /** An explicit workspace import authorizes exactly the validated native turn for the connected account. */
   importWorkspaceSyncPrompt(prompt: Parameters<SessionStore['importTranscriptUserPrompt']>[0], account: string): number | null {
     if (!account.trim()) throw new Error('A connected Cloud Sync account is required');
-    return this.db.transaction(() => {
+    let inserted = false;
+    const savedId = this.db.transaction(() => {
       const result = this.importTranscriptUserPrompt(prompt);
+      inserted = result.reason === 'new';
       const id = result.promptRowId ?? result.hookRowId;
       if (id === undefined) return null;
       const row = this.db.prepare(`SELECT workspace_sync_account, origin_device_id FROM user_prompts
@@ -4588,6 +4654,8 @@ export class SessionStore {
       this.db.prepare("DELETE FROM sync_launch_exclusions WHERE kind = 'prompt' AND origin_local_id = ?").run(String(id));
       return id;
     }).immediate();
+    if (inserted && savedId !== null) this.notifySearchDocumentSaved('prompt', savedId);
+    return savedId;
   }
 
   /** Only the normal validated push acknowledgment stamps an approved, previously queued native row. */
@@ -4774,7 +4842,7 @@ export class SessionStore {
       skipTitleDedup?: boolean;
       committedToolUses?: { platformSource: string; contentSessionId: string; toolUseIds: string[] };
     } = {}
-  ): { id: number; createdAtEpoch: number; mergedIntoExisting: boolean } {
+  ): { id: number; createdAtEpoch: number; mergedIntoExisting: boolean; inserted: boolean } {
     // storeObservations skips empty-title rows, which would leave no id to return here.
     // This wrapper stores exactly one observation, so require a title up front rather than
     // returning an undefined id.
@@ -4794,10 +4862,12 @@ export class SessionStore {
       options
     );
 
+    const id = result.observationIds[0];
     return {
-      id: result.observationIds[0],
+      id,
       createdAtEpoch: result.createdAtEpoch,
       mergedIntoExisting: result.mergedIntoExisting[0] ?? false,
+      inserted: result.insertedObservationIds.includes(id),
     };
   }
 
@@ -4844,10 +4914,12 @@ export class SessionStore {
       timestampIso,
       timestampEpoch
     );
+    const id = Number(result.lastInsertRowid);
+    this.notifySearchDocumentSaved('summary', id);
     emitContextInvalidation({ projects: [project] }, 'storeSummary');
 
     return {
-      id: Number(result.lastInsertRowid),
+      id,
       createdAtEpoch: timestampEpoch
     };
   }
@@ -4867,6 +4939,10 @@ export class SessionStore {
       agent_type?: string | null;
       agent_id?: string | null;
       metadata?: string | null;
+      /** Checkout branch at capture (null when detached); see utils/git-head.ts. */
+      branch?: string | null;
+      /** Checkout HEAD commit at capture; branch-scoped reads filter on it. */
+      commit_sha?: string | null;
     }>,
     summary: {
       request: string;
@@ -4887,6 +4963,8 @@ export class SessionStore {
       /** Historical replay records distinct source turns even when the observer gives them identical text. */
       sourceEventKey?: string;
       committedToolUses?: { platformSource: string; contentSessionId: string; toolUseIds: string[] };
+      /** The checkout the summary was requested on; observations carry their own. */
+      summaryGitHead?: { branch: string | null; commitSha: string | null } | null;
     } = {}
   ): {
     observationIds: number[];
@@ -4926,8 +5004,8 @@ export class SessionStore {
         INSERT INTO observations
         (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
          files_read, files_modified, prompt_number, discovery_tokens, agent_type, agent_id, content_hash, created_at, created_at_epoch,
-         generated_by_model, metadata, title_norm_key, reinforcement_dates, last_reinforced)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         generated_by_model, metadata, title_norm_key, reinforcement_dates, last_reinforced, branch, commit_sha)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(memory_session_id, content_hash) DO NOTHING
         RETURNING id
       `);
@@ -4936,6 +5014,18 @@ export class SessionStore {
       );
       type ExistingObservation = ObservationDetails & { id: number };
 
+      // Branch-scoped memory: when the same memory is learned again on another
+      // commit, widen the reused row to every branch rather than keep it hidden
+      // behind the first branch's commit. A learning with no commit says
+      // nothing about where it happened (a transcript replay of an edit the
+      // live hook already stamped, an unreadable checkout), so it keeps the
+      // row's stamp.
+      const widenReusedStamp = (id: number, incomingSha: string | null | undefined): void => {
+        if (!incomingSha) return;
+        this.cachedStatement(
+          'UPDATE observations SET branch = NULL, commit_sha = NULL WHERE id = ? AND commit_sha IS NOT NULL AND commit_sha <> ?'
+        ).run(id, incomingSha);
+      };
       for (const observation of observations) {
         // Skip observations with an empty title (see hasStorableTitle). The worker
         // drops them before calling, so its stored ids stay paired by position.
@@ -4960,6 +5050,7 @@ export class SessionStore {
               observation.title, observation.narrative ?? '', previousDetailsHash) as ExistingObservation[])
             .find(row => computeObservationDetailsHash(previousHash, row) === previousDetailsHash);
           if (previous) {
+            widenReusedStamp(previous.id, observation.commit_sha);
             reinforceObservation(this.db, previous.id, reconfirmedOn);
             observationIds.push(previous.id);
             mergedIntoExisting.push(false);
@@ -4972,6 +5063,7 @@ export class SessionStore {
         // hash was subsequently deleted. Check it before choosing a free hash.
         const detailedRetry = lookupExistingStmt.get(memorySessionId, detailsHash) as ExistingObservation | null;
         if (detailedRetry) {
+          widenReusedStamp(detailedRetry.id, observation.commit_sha);
           reinforceObservation(this.db, detailedRetry.id, reconfirmedOn);
           observationIds.push(detailedRetry.id);
           mergedIntoExisting.push(false);
@@ -4995,6 +5087,7 @@ export class SessionStore {
             retry = null;
           }
           if (retry) {
+            widenReusedStamp(retry.id, observation.commit_sha);
             reinforceObservation(this.db, retry.id, reconfirmedOn);
             observationIds.push(retry.id);
             mergedIntoExisting.push(false);
@@ -5006,6 +5099,7 @@ export class SessionStore {
           const canonical = options.skipTitleDedup ? null : findTier0Canonical(this.db, project, titleNormKey, observation.title);
           if (canonical) {
             this.cachedStatement('UPDATE observations SET occurrence_count = occurrence_count + 1 WHERE id = ?').run(canonical.id);
+            widenReusedStamp(canonical.id, observation.commit_sha);
             reinforceObservation(this.db, canonical.id, reconfirmedOn);
             observationIds.push(canonical.id);
             mergedIntoExisting.push(true);
@@ -5035,7 +5129,9 @@ export class SessionStore {
           observation.metadata ?? null,
           titleNormKey,
           reinforcementSeed.dates,
-          reinforcementSeed.lastReinforced
+          reinforcementSeed.lastReinforced,
+          observation.branch ?? null,
+          observation.commit_sha ?? null
         ) as { id: number }[])[0] ?? null;
 
         let inserted = insertObservation();
@@ -5065,6 +5161,7 @@ export class SessionStore {
         }
         // An exact duplicate re-confirms the stored observation instead of being
         // dropped silently.
+        widenReusedStamp(existing.id, observation.commit_sha);
         reinforceObservation(this.db, existing.id, reconfirmedOn);
         observationIds.push(existing.id);
         mergedIntoExisting.push(false);
@@ -5125,7 +5222,9 @@ export class SessionStore {
               request = ?, investigated = ?, learned = ?, completed = ?, next_steps = ?,
               files_read = ?, files_edited = ?, notes = ?, discovery_tokens = ?,
               created_at = ?, created_at_epoch = ?,
-              sync_rev = ?, synced_at = NULL
+              sync_rev = ?, synced_at = NULL,
+              branch = CASE WHEN ? IS NOT NULL THEN ? ELSE branch END,
+              commit_sha = COALESCE(?, commit_sha)
             WHERE id = ?
           `).run(
             mergedRequest,
@@ -5140,6 +5239,10 @@ export class SessionStore {
             timestampIso,
             timestampEpoch,
             nextRev,
+            // A later stop on another commit moves the summary there; one with no commit keeps it.
+            options.summaryGitHead?.commitSha ?? null,
+            options.summaryGitHead?.commitSha ? options.summaryGitHead.branch : null,
+            options.summaryGitHead?.commitSha ?? null,
             existingSummary.id
           );
 
@@ -5158,8 +5261,9 @@ export class SessionStore {
           const summaryStmt = this.cachedStatement(`
             INSERT INTO session_summaries
             (memory_session_id, project, request, investigated, learned, completed,
-             next_steps, files_read, files_edited, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             next_steps, files_read, files_edited, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+             branch, commit_sha)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
 
           const result = summaryStmt.run(
@@ -5176,7 +5280,9 @@ export class SessionStore {
             promptNumber || null,
             discoveryTokens,
             timestampIso,
-            timestampEpoch
+            timestampEpoch,
+            options.summaryGitHead?.commitSha ? options.summaryGitHead.branch : null,
+            options.summaryGitHead?.commitSha ?? null
           );
           summaryId = Number(result.lastInsertRowid);
         }
@@ -5191,10 +5297,28 @@ export class SessionStore {
     // Identity reads and their writes share the writer lock, avoiding a stale
     // read snapshot if another connection commits before our first insert.
     const stored = storeTx.immediate();
+    this.notifySearchDocumentsSaved(stored.observationIds, stored.summaryId);
     // A later stop replaces the same prompt's summary, including clearing
     // completed next steps. Do not serve that previous text while rendering.
     emitContextInvalidation({ projects: [project] }, 'storeObservations', stored.summaryUpdated ? 'removal' : 'additive');
     return stored;
+  }
+
+  /** A caller wrapping the store in a transaction calls this after its outer commit. */
+  notifySearchDocumentsSaved(observationIds: readonly number[], summaryId: number | null = null): void {
+    for (const id of observationIds) this.notifySearchDocumentSaved('observation', id);
+    if (summaryId !== null) this.notifySearchDocumentSaved('summary', summaryId);
+  }
+
+  private notifySearchDocumentSaved(kind: DocKind, id: number): void {
+    if (this.db.inTransaction) return;
+    try {
+      this.onSearchDocumentSaved?.(kind, id);
+    } catch (error) {
+      // The row is already committed. Let the caller acknowledge the save.
+      logger.warn('SEARCH', 'Could not notify the search index of a committed document', { kind, id },
+        error instanceof Error ? error : undefined);
+    }
   }
 
   /**
@@ -5297,9 +5421,7 @@ export class SessionStore {
     const additionalConditions: string[] = [];
     if (options.viewerSearch) additionalConditions.push(VISIBLE_USER_PROMPT_SQL);
 
-    // FORK: a prompt's project comes from its session, so scoping to a
-    // parent project reaches the sessions its worktrees were adopted into.
-    const scope = searchProjectScopeSql('s', options, { includeMerged: true });
+    const scope = promptSearchProjectScopeSql(this.db, options);
     if (scope) {
       additionalConditions.push(scope.sql);
       params.push(...scope.params);
@@ -5340,69 +5462,20 @@ export class SessionStore {
     return limit ? ordered.slice(0, limit) : ordered;
   }
 
-  /**
-   * The ids of every row a semantic search with this scope can return, for
-   * ChromaSync's narrowed filtered fallback (#5091). Each category uses the
-   * joins, project scope and platform clause of its get*ByIds hydration, so no
-   * row the hydration would keep is missing. Chroma's `sqlite_id` repeats
-   * across doc types, so the categories share one list. Null when more than
-   * `maxIds` rows match.
-   */
-  getSearchScopeRowIds(
-    categories: { observations: boolean; sessions: boolean; prompts: boolean },
-    options: SearchProjectScope & { platformSource?: string },
-    maxIds: number
-  ): number[] | null {
-    const platformSource = options.platformSource ? normalizePlatformSource(options.platformSource) : undefined;
-    const sources = [
-      categories.observations && { alias: 'o', includeMerged: true,
-        from: 'SELECT o.id FROM observations o LEFT JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id' },
-      categories.sessions && { alias: 'ss', includeMerged: true,
-        from: `SELECT ss.id FROM ${summarySearchSource(options.viewerSearch)}` },
-      categories.prompts && { alias: 's', includeMerged: false,
-        from: 'SELECT up.id FROM user_prompts up JOIN sdk_sessions s ON up.session_db_id = s.id' },
-    ].filter((source): source is { alias: string; includeMerged: boolean; from: string } => !!source);
-
-    const ids = new Set<number>();
-    for (const source of sources) {
-      const conditions: string[] = [];
-      const params: Array<string | number> = [];
-      const scope = searchProjectScopeSql(source.alias, options, { includeMerged: source.includeMerged });
-      if (scope) {
-        conditions.push(scope.sql);
-        params.push(...scope.params);
-      }
-      if (platformSource) {
-        conditions.push(`COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`);
-        params.push(platformSource);
-      }
-      const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-      const statement = this.db.prepare(`${source.from} ${where} LIMIT ?`);
-      let rows: Array<{ id: number }>;
-      try {
-        rows = statement.all(...params, maxIds + 1) as Array<{ id: number }>;
-      } finally {
-        statement.finalize();
-      }
-      for (const row of rows) ids.add(row.id);
-      if (ids.size > maxIds) return null;
-    }
-    return [...ids];
-  }
-
   getTimelineAroundTimestamp(
     anchorEpoch: number,
     depthBefore: number = 10,
     depthAfter: number = 10,
     project?: string,
     platformSource?: string,
-    projects?: string[]
+    projects?: string[],
+    branchScope?: BranchScope | null,
   ): {
     observations: any[];
     sessions: any[];
     prompts: any[];
   } {
-    return this.getTimelineAroundObservation(null, anchorEpoch, depthBefore, depthAfter, project, platformSource, projects);
+    return this.getTimelineAroundObservation(null, anchorEpoch, depthBefore, depthAfter, project, platformSource, projects, branchScope);
   }
 
   getTimelineAroundObservation(
@@ -5412,7 +5485,8 @@ export class SessionStore {
     depthAfter: number = 10,
     project?: string,
     platformSource?: string,
-    projects?: string[]
+    projects?: string[],
+    branchScope?: BranchScope | null,
   ): {
     observations: any[];
     sessions: any[];
@@ -5420,9 +5494,17 @@ export class SessionStore {
   } {
     const normalizedPlatformSource = platformSource ? normalizePlatformSource(platformSource) : undefined;
     const readProjects = scopedProjects({ project, projects });
-    const buildScope = (rowAlias: string, sessionAlias: string, includeMergedProject: boolean = false): { clause: string; params: any[] } => {
+    const buildScope = (rowAlias: string, sessionAlias: string, includeMergedProject: boolean = false, stamped: boolean = false): { clause: string; params: any[] } => {
       const conditions: string[] = [];
       const params: any[] = [];
+
+      // Branch-scoped memory: rows made on another branch's unmerged commits.
+      // Prompts carry no commit and are never hidden.
+      const branchFilter = stamped ? branchScopeSql(`${rowAlias}.commit_sha`, branchScope) : null;
+      if (branchFilter) {
+        conditions.push(branchFilter.sql);
+        params.push(...branchFilter.params);
+      }
 
       if (readProjects.length > 0) {
         const scope = projectScopeSql(rowAlias, readProjects, { includeMerged: includeMergedProject });
@@ -5440,10 +5522,10 @@ export class SessionStore {
         params
       };
     };
-    const observationScope = buildScope('o', 'src', true);
-    const summaryScope = buildScope('ss', 'src', true);
-    // sdk_sessions carries the adoption pointer too, so a timeline scoped to a
-    // parent project keeps its prompts next to the observations it adopted.
+    const observationScope = buildScope('o', 'src', true, true);
+    const summaryScope = buildScope('ss', 'src', true, true);
+    // FORK: sdk_sessions carries the adoption pointer too, so a timeline scoped to
+    // a parent project keeps its prompts next to the observations it adopted.
     const promptScope = buildScope('s', 's', true);
 
     let startEpoch: number;
@@ -5857,9 +5939,11 @@ export class SessionStore {
       summary.created_at_epoch,
       typeof summary.merged_into_project === 'string' ? summary.merged_into_project : null
     );
+    const id = Number(result.lastInsertRowid);
+    this.notifySearchDocumentSaved('summary', id);
     emitContextInvalidation({ projects: importedRowProjects(summary) }, 'importSessionSummary');
 
-    return { imported: true, id: result.lastInsertRowid as number };
+    return { imported: true, id };
   }
 
   importObservation(obs: {
@@ -5991,6 +6075,7 @@ export class SessionStore {
       if (dedup.enabled) this.maintainDedupOnInsert(obs.project, id, saved.title, dedup);
       return id;
     })();
+    this.notifySearchDocumentSaved('observation', importedId);
     emitContextInvalidation({ projects: importedRowProjects(obs) }, 'importObservation');
 
     return { imported: true, id: importedId };
@@ -6091,7 +6176,8 @@ export class SessionStore {
       prompt.native_prompt_hash ?? null
     );
 
-    this.promptCommitted('importUserPrompt', sessionDbId);
-    return { imported: true, id: result.lastInsertRowid as number };
+    const id = Number(result.lastInsertRowid);
+    this.promptCommitted('importUserPrompt', sessionDbId, id);
+    return { imported: true, id };
   }
 }

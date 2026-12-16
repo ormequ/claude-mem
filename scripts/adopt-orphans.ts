@@ -3,8 +3,8 @@
 //
 // Runs from the dev checkout and imports src/ directly, whereas `adopt-mem`
 // otherwise execs the INSTALLED plugin-cache build. The two are different
-// slices of the code; this command only depends on the merged_into_project /
-// chroma_merge_synced_at columns, and adoptOrphan checks for them explicitly
+// slices of the code; this command only depends on the merged_into_project
+// columns, and adoptOrphan checks for them explicitly
 // rather than crashing on a schema mismatch.
 import {
   scanOrphans, readDeclines, recordDecline, resetDeclines, isSuppressed, adoptOrphan,
@@ -186,6 +186,5 @@ for (const c of pending) {
 
 if (adoptedObs + adoptedSums > 0) {
   console.log(`\nAdopted ${adoptedObs + adoptedSums} rows total.`);
-  console.log('Chroma is patched by the worker on its next drain (up to an hour) — semantic search lags until then.');
 }
 process.exit(0);

@@ -212,11 +212,7 @@ export async function scanOrphans(opts: { dataDirectory?: string; repoPath?: str
   return result;
 }
 
-/**
- * Whether `table` has a column named `column`. Same shape as
- * ChromaMergeDrain.ts's `hasFlagColumn` — kept as a local copy rather than an
- * import, since this module must not depend on the sync module.
- */
+/** Whether `table` has a column named `column`. */
 function hasColumn(db: Database, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some(c => c.name === column);
@@ -299,10 +295,8 @@ export function isSuppressed(candidate: OrphanCandidate, declines: Map<string, s
 /**
  * Adopt one orphaned project into its parent.
  *
- * Mirrors WorktreeAdoption.ts:237-252: set the merge pointer and reset
- * `chroma_merge_synced_at` to NULL, which enqueues the row for the worker's
- * ChromaMergeDrain. This process must NOT open a Chroma writer of its own —
- * the worker holds the single-writer lock (FORK_NOTES.md:313-338).
+ * Sets the same merge pointer WorktreeAdoption does; search scopes by project
+ * in SQL, so nothing else has to be patched.
  *
  * `AND merged_into_project IS NULL` makes it idempotent.
  */
@@ -312,8 +306,7 @@ export function adoptOrphan(
   opts: { dataDirectory?: string } = {}
 ): { observations: number; summaries: number; sessions: number } {
   // Adopting a project into itself would set merged_into_project = project: a
-  // self-pointer that no read path distinguishes from NULL, but that the
-  // ChromaMergeDrain would keep re-queueing. See ChromaMergeDrain.ts.
+  // self-pointer that no read path distinguishes from NULL.
   if (project === parentProject) {
     return { observations: 0, summaries: 0, sessions: 0 };
   }
@@ -322,15 +315,11 @@ export function adoptOrphan(
   const dbPath = path.join(dataDirectory, 'claude-mem.db');
   const db = openConfiguredSqliteDatabase(dbPath);
   try {
-    // Both columns this function writes, on both tables — each added by its
-    // own ALTER TABLE migration, so any one of the four can be missing on an
-    // unmigrated DB. Checking only observations.merged_into_project (as this
-    // used to) leaves the other three reachable and unchecked.
+    // Each table's column comes from its own ALTER TABLE migration, so either
+    // can be missing on an unmigrated DB.
     for (const table of ['observations', 'session_summaries'] as const) {
-      for (const column of ['merged_into_project', 'chroma_merge_synced_at'] as const) {
-        if (!hasColumn(db, table, column)) {
-          throw new Error(`${table}.${column} is missing — run the worker once to migrate`);
-        }
+      if (!hasColumn(db, table, 'merged_into_project')) {
+        throw new Error(`${table}.merged_into_project is missing — run the worker once to migrate`);
       }
     }
 
@@ -344,11 +333,11 @@ export function adoptOrphan(
     const sessionsMigrated = hasColumn(db, 'sdk_sessions', 'merged_into_project');
     const tx = db.transaction(() => {
       observations = db.prepare(
-        `UPDATE observations SET merged_into_project = ?, chroma_merge_synced_at = NULL
+        `UPDATE observations SET merged_into_project = ?
          WHERE project = ? AND merged_into_project IS NULL`
       ).run(parentProject, project).changes;
       summaries = db.prepare(
-        `UPDATE session_summaries SET merged_into_project = ?, chroma_merge_synced_at = NULL
+        `UPDATE session_summaries SET merged_into_project = ?
          WHERE project = ? AND merged_into_project IS NULL`
       ).run(parentProject, project).changes;
       if (sessionsMigrated) {

@@ -16,18 +16,12 @@
   tick above) silent no-ops: the hourly re-run this fork added had, in
   practice, never adopted anything except by the lottery of a message being
   in flight at the exact tick instant. Measured 2026-07-16: a manual `adopt`
-  left `chromaFailed=384`, and the next tick logged nothing at all.
+  found 384 unpatched rows, and the next tick had logged nothing at all.
   The registry records RAW cwds, not resolved repo roots — resolving costs a
   `git rev-parse` subprocess and the recording site (`SessionManager`'s
   observation enqueue, upstream, one line) is a per-tool-call hot path; a
   known cwd costs one Set lookup and no I/O. Adoption resolves lazily, as it
   already did. Dead paths (removed worktrees) are pruned on write.
-  (Historical note: this discovery bug used to also starve the Chroma retry,
-  because adoption patched Chroma inline and relied on the next scan to repair a
-  failed patch. Since 2026-07-19 Chroma patching is a durable SQLite-flag drain
-  independent of worktree discovery — see `chroma.md`, "merge-patch drain" — so a
-  starved tick no longer loses Chroma updates, only delays SQLite adoption of
-  newly-merged branches.)
   **Since v13.35** upstream discovers repos from `sdk_sessions.cwd` (recorded
   since migration v53), which is durable and covers what the registry was
   added for. The registry stays as a union because v53 is new to this fork's
@@ -94,21 +88,6 @@
   every ISO decline (space `0x20` < `T` 0x54) and suppress that project
   forever with no signal.
 
-## Sync-lane Chroma flag
-
-- `WorktreeAdoption` sync-lane path re-nulls the Chroma flag itself. Upstream
-  v13.12 routes the merged_into_project write through `emitRemapProject`
-  (two-lane cloud sync) instead of the plain UPDATE when a sync lane exists —
-  and that outbox knows nothing about `chroma_merge_synced_at`, so the remapped
-  rows would never enter the worker's ChromaMergeDrain queue. The fork clears
-  the flag on exactly those rows after the remap (`clearObsChromaFlag` /
-  `clearSumChromaFlag`, keyed on the parent pointer the remap just wrote).
-  Upstream's own `updateMergedIntoProject` now takes typed
-  `MergedIntoProjectTarget[]` — it converged on the fork's obs/summary id
-  collision fix, so that delta is gone; `ChromaMergeDrain` maps to it.
-  `tests/services/infrastructure/worktree-adoption-chroma.test.ts` (upstream
-  #3331) was rewritten to assert the queue, not an inline Chroma write.
-
 ## The session pointer (prompts follow their observations)
 
 - Adoption also sets `merged_into_project` on `sdk_sessions`
@@ -137,11 +116,6 @@
   for the `sdk_sessions` alias (`SessionSearch.searchUserPrompts`,
   `SessionStore.getUserPromptsByIds`), plus `PaginationHelper.getPrompts`,
   `getRecentSessionsWithStatus` and the timeline prompt scope.
-- Chroma's per-project prompt collections are still keyed by the raw session
-  project. Prompt search reads SQLite on every strategy
-  (`SearchManager` calls `searchUserPrompts` on the Chroma path too), so the
-  read paths are correct; a semantic prompt lane over Chroma would need a
-  drain like `ChromaMergeDrain`.
 
 ## `project merge` (upstream, v13.35) and the fork's pointers
 
@@ -153,11 +127,7 @@ inside the worker (`POST /api/projects/merge`), which then invalidates the
 SessionStart context cache. The fork adds, in the same transaction:
 
 - `sdk_sessions.merged_into_project = <into>` for `<from>` sessions, so their
-  prompts follow (reported as `mergedSessions`);
-- `chroma_merge_synced_at = NULL` on the merged rows, so `ChromaMergeDrain`
-  owns the retry. Upstream still patches Chroma inline right after the commit;
-  on success the rows are stamped back off the queue, on failure they stay
-  queued and the worker's next drain patches them (no re-run needed).
+  prompts follow (reported as `mergedSessions`).
 
 Side effects worth knowing before running it on real data: on a database with
 the sync columns the stamp goes through `emitRemapProject`, which bumps
@@ -165,7 +135,4 @@ the sync columns the stamp goes through `emitRemapProject`, which bumps
 (purged at the next worker boot when cloud sync is not configured). Reads follow
 one hop (`projectReadKeys`), so `<into>` also sees the worktree rows adopted into
 `<from>`. To undo (worker stopped): set `merged_into_project = NULL` where
-`project = <from> AND merged_into_project = <into>` on all three tables. The
-Chroma metadata keeps `merged_into_project = <into>` until a Chroma rebuild
-(`chroma.md`), which is harmless for reads because SQLite hydration re-scopes
-every Chroma hit. Test: `tests/services/infrastructure/project-merge.test.ts`.
+`project = <from> AND merged_into_project = <into>` on all three tables. Test: `tests/services/infrastructure/project-merge.test.ts`.

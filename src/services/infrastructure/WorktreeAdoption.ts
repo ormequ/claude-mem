@@ -32,12 +32,6 @@ export interface AdoptionResult {
    * their own, so this is what moves them with their observations.
    */
   adoptedSessions: number;
-  /**
-   * Rows flagged (chroma_merge_synced_at = NULL) for the worker's
-   * ChromaMergeDrain to patch. Adoption no longer writes to Chroma directly —
-   * the CLI adopt process can't take the single-writer lock the worker holds.
-   */
-  chromaQueued: number;
   /** Bare-repo worktree rows moved off the folder-only key they were stored under before #4958. */
   rekeyedSessions: number;
   rekeyedObservations: number;
@@ -87,7 +81,7 @@ function gitTimeoutError(): Error {
  * call on a slow or sleeping volume froze the worker's event loop for the
  * whole timeout. Adoption shares that loop with `/api/health`: the health
  * endpoint went silent for up to 15 s per git call, hooks reclaimed the worker
- * as wedged, and every restart re-ran adoption and the Chroma backfill
+ * as wedged, and every restart re-ran adoption
  * (#4741). Async (spawn, not spawnSync), like runNpmStrict in
  * npx-cli/install/npm-install-helper.ts, keeping the timeout, the error
  * classification and windowsHide semantics of the spawnSync it replaces.
@@ -332,30 +326,18 @@ function listOrphanProjectKeys(
   db: import('bun:sqlite').Database,
   parentProject: string,
   liveWorktreeProjects: Set<string>,
-  /** False narrows to keys still awaiting adoption, for reporting. */
-  includeAlreadyAdopted: boolean,
   writerEvidence: WriterEvidence
 ): string[] {
   const prefix = `${parentProject}/`;
   // '0' is the byte after '/', so [prefix, upperBound) is exactly the children.
   const upperBound = `${parentProject}0`;
-  // Mirrors selectObsForPatch: already-adopted rows stay eligible so a Chroma
-  // patch that failed after the SQL commit can retry. The update itself is a
-  // no-op for them, so re-runs neither double-count nor bump sync revs.
-  const adoptedClause = includeAlreadyAdopted
-    ? 'AND (merged_into_project IS NULL OR merged_into_project = ?)'
-    : 'AND merged_into_project IS NULL';
-  const params = includeAlreadyAdopted
-    ? [prefix, upperBound, parentProject, prefix, upperBound, parentProject]
-    : [prefix, upperBound, prefix, upperBound];
-
   const rows = db.prepare(
     `SELECT DISTINCT project FROM observations
-      WHERE project >= ? AND project < ? ${adoptedClause}
+      WHERE project >= ? AND project < ? AND merged_into_project IS NULL
      UNION
      SELECT DISTINCT project FROM session_summaries
-      WHERE project >= ? AND project < ? ${adoptedClause}`
-  ).all(...params) as Array<{ project: string }>;
+      WHERE project >= ? AND project < ? AND merged_into_project IS NULL`
+  ).all(prefix, upperBound, prefix, upperBound) as Array<{ project: string }>;
 
   return rows
     .map(r => r.project)
@@ -569,7 +551,6 @@ export async function adoptMergedWorktrees(opts: {
     adoptedObservations: 0,
     adoptedSummaries: 0,
     adoptedSessions: 0,
-    chromaQueued: 0,
     rekeyedSessions: 0,
     rekeyedObservations: 0,
     rekeyedSummaries: 0,
@@ -646,23 +627,11 @@ export async function adoptMergedWorktrees(opts: {
     }
     const writerEvidence = readWriterEvidence(db, obsColumns, sumColumns);
 
-    // Adoption only marks rows in SQLite; the worker's ChromaMergeDrain patches
-    // Chroma (it holds the single-writer lock the CLI adopt process can't take).
-    // Resetting chroma_merge_synced_at to NULL enqueues the row for that drain.
-    // Older fork DBs may have merged_into_project but not yet the flag column —
-    // fall back to a flagless UPDATE there; the migration adds the column and a
-    // later pass re-runs the drain against the still-NULL default.
-    const obsHasFlag = obsColumns.some(c => c.name === 'chroma_merge_synced_at');
-    const sumHasFlag = sumColumns.some(c => c.name === 'chroma_merge_synced_at');
     const updateObs = db.prepare(
-      obsHasFlag
-        ? 'UPDATE observations SET merged_into_project = ?, chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL'
-        : 'UPDATE observations SET merged_into_project = ? WHERE project = ? AND merged_into_project IS NULL'
+      'UPDATE observations SET merged_into_project = ? WHERE project = ? AND merged_into_project IS NULL'
     );
     const updateSum = db.prepare(
-      sumHasFlag
-        ? 'UPDATE session_summaries SET merged_into_project = ?, chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL'
-        : 'UPDATE session_summaries SET merged_into_project = ? WHERE project = ? AND merged_into_project IS NULL'
+      'UPDATE session_summaries SET merged_into_project = ? WHERE project = ? AND merged_into_project IS NULL'
     );
     // Prompts have no project column — they resolve through their session. The
     // pointer therefore has to move on sdk_sessions too, on BOTH lanes:
@@ -671,14 +640,6 @@ export async function adoptMergedWorktrees(opts: {
     const sessHasColumn = sessColumns.some(c => c.name === 'merged_into_project');
     const updateSess = sessHasColumn
       ? db.prepare('UPDATE sdk_sessions SET merged_into_project = ? WHERE project = ? AND merged_into_project IS NULL')
-      : null;
-    // Used only on the sync-lane path below, where the remap is emitted through
-    // the outbox instead of these UPDATEs.
-    const clearObsChromaFlag = obsHasFlag
-      ? db.prepare('UPDATE observations SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL')
-      : null;
-    const clearSumChromaFlag = sumHasFlag
-      ? db.prepare('UPDATE session_summaries SET chroma_merge_synced_at = NULL WHERE project = ? AND merged_into_project IS NULL')
       : null;
 
     // Two-lane sync (plan Phase 3 task 2): this function runs on its OWN DB
@@ -694,16 +655,6 @@ export async function adoptMergedWorktrees(opts: {
       let sumChanges: number;
       result.adoptedSessions += updateSess?.run(parentProject, worktreeProject).changes ?? 0;
       if (syncLane) {
-        // FORK: emitRemapProject sets merged_into_project through the sync
-        // outbox, which knows nothing about chroma_merge_synced_at — so the
-        // rows it remaps would never enter the worker's ChromaMergeDrain
-        // queue. Null the flag first, on the same predicate the remap uses, so
-        // exactly the rows this run adopts are queued. Clearing after the remap
-        // by the parent pointer would re-queue every earlier-adopted row on
-        // every pass (upstream #6466 fixed the same re-read for its inline
-        // patch); an unmerged row with a NULL flag is not drained.
-        clearObsChromaFlag?.run(worktreeProject);
-        clearSumChromaFlag?.run(worktreeProject);
         const remap = emitRemapProject(
           db!,
           { project: worktreeProject, merged_into_project_is_null: true },
@@ -717,7 +668,6 @@ export async function adoptMergedWorktrees(opts: {
       }
       result.adoptedObservations += obsChanges;
       result.adoptedSummaries += sumChanges;
-      result.chromaQueued += obsChanges + sumChanges;
     };
 
     // `--branch` is a targeted squash-merge escape hatch; no orphan sweep.
@@ -746,7 +696,7 @@ export async function adoptMergedWorktrees(opts: {
           ]),
           ...submoduleCheckouts.flatMap(checkout => getPathModeProjectContext(checkout).allProjects),
         ]);
-        orphanProjects = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, false, writerEvidence);
+        orphanProjects = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, writerEvidence);
         result.orphanedWorktrees = orphanProjects;
       }
     }
@@ -807,14 +757,9 @@ export async function adoptMergedWorktrees(opts: {
     db?.close();
   }
 
-  // Chroma is patched asynchronously by the worker's ChromaMergeDrain, which
-  // reads the chroma_merge_synced_at = NULL flag this function set. Adoption
-  // never opens a Chroma writer of its own.
-
   if (
     result.adoptedObservations > 0 ||
     result.adoptedSummaries > 0 ||
-    result.chromaQueued > 0 ||
     result.rekeyedSessions > 0 ||
     result.errors.length > 0
   ) {
@@ -826,7 +771,6 @@ export async function adoptMergedWorktrees(opts: {
       orphanedWorktrees: result.orphanedWorktrees,
       adoptedObservations: result.adoptedObservations,
       adoptedSummaries: result.adoptedSummaries,
-      chromaQueued: result.chromaQueued,
       rekeyedSessions: result.rekeyedSessions,
       rekeyedObservations: result.rekeyedObservations,
       rekeyedSummaries: result.rekeyedSummaries,

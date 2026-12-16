@@ -38,10 +38,10 @@ conflict. Merge from the recorded base instead — the upstream commit this tree
 was last merged with:
 
 ```
-fork base: 9527efeb2  ("docs(skills): silo onboarding in the community sweep, plus fixes from past runs (#6915)", upstream v17.2.6 + 22)
+fork base: 780b74977  ("feat(sync): connect an existing installation without importing prompts (#7301)", upstream v17.11.0 + 1)
 git fetch upstream main --no-tags --filter=blob:none
-git merge-tree --write-tree --name-only --merge-base=9527efeb2 HEAD upstream/main   # dry run, touches nothing
-git merge-recursive 9527efeb2 -- HEAD upstream/main   # real 3-way with rename detection; commit it as a single-parent commit
+git merge-tree --write-tree --name-only --merge-base=780b74977 HEAD upstream/main   # dry run, touches nothing
+git merge-recursive 780b74977 -- HEAD upstream/main   # real 3-way with rename detection; commit it as a single-parent commit
 ```
 
 **Update the recorded base to the new upstream tip every time upstream is

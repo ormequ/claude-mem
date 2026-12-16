@@ -8,7 +8,7 @@
   and empty results (search) despite sharing the project id. The fork strips
   that scoping on every read path, in two places:
   - **Session-start injection + welcome hint.** `ObservationCompiler`
-    (`queryObservationsMulti` / `querySummariesMulti` / `countObservationsByProjects`)
+    (`queryObservationsMulti` / `querySummariesMulti` / `hasContextMemory`)
     no longer takes/applies `platformSource`; `ContextBuilder` and the
     `/api/context/inject` welcome-hint gate stop threading it. Since v13.35 the
     observation query lives in `queryObservationsNewest` (per-key recency
@@ -18,14 +18,14 @@
     does not pass the request's platform into `generateContextWithStats` (the
     context cache is still keyed by it, which only duplicates identical
     variants); the server runtime (`/v1/context`) keeps it. Re-sync: re-drop the
-    platform clause from `countObservationsByProjects` / `querySummariesMulti`
+    platform clause from `hasContextMemory` / `querySummariesMulti`
     and the `platformSource` argument of `queryObservationsMulti`. Tests: `tests/context/observation-compiler.test.ts`,
     `tests/worker/http/routes/search-routes-welcome-hint.test.ts`.
   - **Search / timeline** (`mem-search`, MCP `search`, `/api/search`,
     `/api/context/semantic`). `SearchManager.normalizeParams` now always
-    `delete`s `platformSource` / `platform_source`, so the downstream Chroma
-    where-filters, FTS, and SQLite hydration never receive one. The upstream
-    `platformScopedChromaZeroFallback` branch is now unreachable via the public
+    `delete`s `platformSource` / `platform_source`, so the downstream vector
+    scope, FTS, and SQLite hydration never receive one. The upstream
+    `platform-scoped vector-zero fallback` branch is now unreachable via the public
     `search()` API. Re-sync: re-apply the always-delete in `normalizeParams`.
     Tests: `tests/worker/search-manager.test.ts`,
     `tests/worker/SearchManager.timeline-anchor.test.ts (g)`,
@@ -33,7 +33,7 @@
   - **by-file + `SearchOrchestrator`** (`/api/search/by-file`, the strategy
     layer). `SearchOrchestrator.normalizeParams` mirrors the SearchManager
     always-delete (its `executeWithFallback` platform-scoped-zero branch is now
-    inert). Since v13.35 upstream falls back to FTS on any empty Chroma answer,
+    inert). Since v13.35 upstream falls back to FTS on any empty vector answer,
     so the guardrail asserts that fallback call carries no platform either.
     Re-sync: re-apply there too. Tests:
     `tests/worker/search/search-orchestrator.test.ts`,

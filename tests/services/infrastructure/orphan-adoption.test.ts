@@ -52,8 +52,7 @@ function makeDataDir(knownCwds: string[]): string {
     project TEXT NOT NULL,
     created_at TEXT NOT NULL,
     created_at_epoch INTEGER NOT NULL,
-    merged_into_project TEXT,
-    chroma_merge_synced_at INTEGER
+    merged_into_project TEXT
   )`);
   db.run(`CREATE TABLE session_summaries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,8 +60,7 @@ function makeDataDir(knownCwds: string[]): string {
     project TEXT NOT NULL,
     created_at TEXT NOT NULL,
     created_at_epoch INTEGER NOT NULL,
-    merged_into_project TEXT,
-    chroma_merge_synced_at INTEGER
+    merged_into_project TEXT
   )`);
   db.close();
   return dir;
@@ -392,13 +390,9 @@ describe('decline store', () => {
 });
 
 describe('adoptOrphan', () => {
-  it('sets merged_into_project and queues both tables for the Chroma drain', async () => {
+  it('sets merged_into_project on both tables', async () => {
     const dataDir = makeDataDir([]);
     addRows(dataDir, 'demo/gone', 3, 2);
-    const db = new Database(path.join(dataDir, 'claude-mem.db'));
-    db.run('UPDATE observations SET chroma_merge_synced_at = 111');
-    db.run('UPDATE session_summaries SET chroma_merge_synced_at = 222');
-    db.close();
 
     const changed = adoptOrphan('demo/gone', 'demo', { dataDirectory: dataDir });
 
@@ -406,10 +400,10 @@ describe('adoptOrphan', () => {
 
     const check = new Database(path.join(dataDir, 'claude-mem.db'));
     const obs = check.prepare(
-      "SELECT COUNT(*) n FROM observations WHERE merged_into_project = 'demo' AND chroma_merge_synced_at IS NULL"
+      "SELECT COUNT(*) n FROM observations WHERE merged_into_project = 'demo'"
     ).get() as { n: number };
     const sums = check.prepare(
-      "SELECT COUNT(*) n FROM session_summaries WHERE merged_into_project = 'demo' AND chroma_merge_synced_at IS NULL"
+      "SELECT COUNT(*) n FROM session_summaries WHERE merged_into_project = 'demo'"
     ).get() as { n: number };
     check.close();
 
@@ -419,8 +413,7 @@ describe('adoptOrphan', () => {
 
   it('refuses to adopt a project into itself', async () => {
     // An umbrella checkout resolves parent and child to the same project name.
-    // Writing merged_into_project = project changes no read result and queues
-    // every row for a Chroma patch that changes no metadata.
+    // Writing merged_into_project = project changes no read result.
     const dataDir = makeDataDir([]);
     addRows(dataDir, 'demo', 3, 2);
 
@@ -493,18 +486,15 @@ describe('adoptOrphan', () => {
   });
 
   it('names the missing table and column when a migration has not run', async () => {
-    // The PRAGMA check must cover all four columns adoptOrphan depends on
-    // (merged_into_project and chroma_merge_synced_at on both tables), each
-    // added by its own ALTER TABLE migration — not just
-    // observations.merged_into_project. Drop just one of the other three and
-    // confirm the error names it specifically.
+    // Each table's column has its own ALTER TABLE migration, so the check must
+    // cover session_summaries too, not just observations.
     const dataDir = makeDataDir([]);
     const db = new Database(path.join(dataDir, 'claude-mem.db'));
-    db.run('ALTER TABLE observations DROP COLUMN chroma_merge_synced_at');
+    db.run('ALTER TABLE session_summaries DROP COLUMN merged_into_project');
     db.close();
 
     expect(() => adoptOrphan('demo/gone', 'demo', { dataDirectory: dataDir }))
-      .toThrow('observations.chroma_merge_synced_at is missing');
+      .toThrow('session_summaries.merged_into_project is missing');
   });
 });
 

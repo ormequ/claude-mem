@@ -5,7 +5,7 @@
 > This repository is a personal fork with local fixes and different defaults. Nothing
 > here is upstream's responsibility. What differs and why: [`FORK_NOTES.md`](FORK_NOTES.md).
 >
-> Last upstream version merged in: **v17.2.6** (`9527efeb`).
+> Last upstream version merged in: **v17.11.0** (`780b7497`).
 
 ## What this fork adds
 
@@ -13,7 +13,6 @@
 |---|---|---|
 | Cross-harness memory reads | A project's memory is the project's, not the harness's — a session in any harness sees all of it | [`cross-harness-reads.md`](fork-notes/cross-harness-reads.md) |
 | Merged-worktree adoption | Memory written in a worktree used to disappear with the worktree; an hourly pass re-points it at the parent project | [`adoption.md`](fork-notes/adoption.md) |
-| Chroma backfill reliability | Watermarks reconciled against Chroma itself, one timed-out call no longer kills the batch, corruption recovery runbook | [`chroma.md`](fork-notes/chroma.md) |
 | Request pacing for OpenAI-compatible providers | A rolling request ceiling instead of a dropped batch when the provider rate-limits | [`provider-rate-limits.md`](fork-notes/provider-rate-limits.md) |
 | `harness-review` skill | Measures whether the harness is improving: correction rate, re-derived facts, silently worked-around errors | [`prompts-and-harness-review.md`](fork-notes/prompts-and-harness-review.md) |
 | Narrower install defaults | Telemetry off, a `compact` skill set, `smart_*` MCP tools behind an env gate | [`install-defaults.md`](fork-notes/install-defaults.md) |
@@ -83,7 +82,7 @@ new upstream release: [`upgrade-checklist.md`](fork-notes/upgrade-checklist.md).
     <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License">
   </a>
   <a href="package.json">
-    <img src="https://img.shields.io/badge/version-17.2.6-green.svg" alt="Version">
+    <img src="https://img.shields.io/badge/version-17.11.0-green.svg" alt="Version">
   </a>
   <a href="package.json">
     <img src="https://img.shields.io/badge/node-%5E20.19%20%7C%7C%20%3E%3D22.12-brightgreen.svg" alt="Node">
@@ -138,6 +137,7 @@ new upstream release: [`upgrade-checklist.md`](fork-notes/upgrade-checklist.md).
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> •
+  <a href="#what-you-get">What You Get</a> •
   <a href="#how-it-works">How It Works</a> •
   <a href="#mcp-search-tools">Search Tools</a> •
   <a href="#documentation">Documentation</a> •
@@ -151,7 +151,7 @@ new upstream release: [`upgrade-checklist.md`](fork-notes/upgrade-checklist.md).
 </p>
 
 <p align="center">
-  Claude-Mem runs a second agent beside it that takes notes while it works. The next session starts with a short index of what matters, and pulls in the details only when it needs them. Works with Claude Code, Codex, Cursor, OpenCode and 11 more agents. Copilot CLI, Goose, Roo Code, Warp and Zed can search your memory, but their sessions aren't recorded.
+  Claude-Mem runs a second agent beside it that takes notes while it works. The next session starts with a short index of what matters, and pulls in the details only when it needs them. Works with Claude Code, Codex, Cursor, OpenCode and 11 more agents. Copilot CLI, Goose, Roo Code, Warp, Zed and Amp can search your memory, but their sessions aren't recorded.
 </p>
 
 ---
@@ -319,12 +319,28 @@ The installer handles dependencies, plugin setup, AI provider configuration, wor
 
 ## What You Get
 
+### My Work: see what your agents did, and what waits on you
+
+Run `npx claude-mem start`, then `npx claude-mem status` to see the worker's port. **My Work** is the page at `http://localhost:<port>/`. It tells you how many requests are waiting on you, leads with the one you need to act on, and lists what your agents are still working on beside it. Every screen below has its own address on the same worker, so Back and bookmarks land where you left off.
+
+- 🎯 **Focus areas** (`/?view=focus`). Your requests grouped by what you're trying to get done, each with a goal you can edit. **Current** keeps them in your order, **Suggested** offers new areas one at a time to keep or dismiss, and **Past focus** keeps the months behind you. Busy areas split into sub focuses on their own.
+- 📋 **Requests** (`/?view=requests`). Every request on one line, with tabs for **Needs you**, **Working**, **Idle** and **Shipped**, and **By agent** to see who worked on what. Open one to see whose move it is, then its conversation, records and deliverables.
+- 🗂️ **Review Stack** (`/?view=review-stack`). Flip through saved cards in **Browse**, or switch to **Work** to mark each one **Seen**, save it, leave a follow-up or skip it. Your agent can add cards with the `import_review_cards` tool.
+- 📏 **My Rules** (`/?view=rules`). Rules suggested from how you actually work. Approve or reject each suggestion; approved rules go into `MY-RULES.md`, and **Load my rules into Claude Code** makes your agent follow them. Anything you reject waits under **Dismissed** with Undo.
+- 🔎 **Find work** (`/?view=find`, or Cmd K / Ctrl K). Find a focus area by its name or goal, a request by its title, or a rule in use. **Search loaded memories** carries the same words into Memory.
+- ⚙️ **Workspace** (`/?view=workspace`, the **…** in the top bar). Theme, language and focus area artwork, plus Team view, help and developer options.
+- 💻 **Machine and sync** (`/?view=machine`, from Workspace). Where this computer reads your work from, cloud sync, the last focus review, the worker version and the last learning run. When a review fails, the details are here.
+
+Read the [My Work guide](https://docs.claude-mem.ai/usage/my-work) for every screen. Memory, sessions and settings are under **Memory**, at `/viewer`.
+
+### Memory that runs on its own
+
 - 🧠 **The next session starts where the last one left off.** Each session opens with a compact index of past observations, layered so the agent opens full details only when it needs them, and the header can show what each layer costs in tokens.
+- ✨ **[Replay your 2026](docs/year-in-review.md).** Try `/2026` in Claude Code or Grok Build, `$claude-mem:2026` in Codex, or `npx claude-mem@latest 2026` in a local terminal. Your recap plays automatically and ends with three shareable cards. No account needed.
 - 🔍 **Find anything you worked on.** The mem-search skill searches your project history in three steps (index, timeline, details), so the agent spends tokens only on what it opens.
-- 🖥️ **Watch it work, and keep track of yours.** My Work shows live requests, progress, human handoffs and a saved review queue at the worker URL printed on startup. [Guide](https://docs.claude-mem.ai/usage/my-work). Memory, sessions and settings remain at `/viewer`.
 - 👥 **Share with your team, if you want.** TeamBrain is an optional shared workspace beside My Work, with real team work lists, member attribution and linked findings. Each person chooses what to share; personal requests and review notes stay separate. [Set up a team](https://cmem.ai/teambrain/start).
 - 💻 **Search from Claude Desktop.** Search your memory from Claude Desktop conversations.
-- 🔒 **Keep secrets out.** Wrap anything in `<private>` tags and it never gets stored.
+- 🔒 **Keep secrets out of automatic capture.** `<private>` blocks in prompt text, tool inputs and tool results are removed before storage, search and Cloud Sync. On the local worker (the default runtime), explicit saves keep the text as sent.
 - 🖼️ **Screenshots, kept by default.** Keep converted copies of tool screenshots under `~/.claude-mem/media-v1/` and show them in My Work, upload them to cmem.ai only when Cloud Sync is on, and send them to the observer model only when image inference is separately enabled. Turn it off with the "Keep images" switch in Settings ([details](https://docs.claude-mem.ai/configuration#screenshots-and-images)).
 - ⚙️ **Choose what gets injected.** Fine-grained settings for what context a new session starts with.
 - 🤖 **Nothing to remember to do.** It runs on its own once installed.
@@ -357,11 +373,12 @@ The installer handles dependencies, plugin setup, AI provider configuration, wor
 - **[Hooks Reference](https://docs.claude-mem.ai/architecture/hooks)** - Every hook entry explained
 - **[Worker Service](https://docs.claude-mem.ai/architecture/worker-service)** - HTTP API & Bun management
 - **[Database](https://docs.claude-mem.ai/architecture/database)** - SQLite schema & FTS5 search
-- **[Search Architecture](https://docs.claude-mem.ai/architecture/search-architecture)** - Hybrid search with Chroma vector database
+- **[Search Architecture](https://docs.claude-mem.ai/architecture/search-architecture)** - Hybrid search with local embeddings
 
 ### Configuration & Development
 
 - **[Configuration](https://docs.claude-mem.ai/configuration)** - Environment variables & settings
+- **[GBrain export](https://docs.claude-mem.ai/gbrain-export)** - Opt-in: copy each new observation into a [gbrain](https://github.com/garrytan/gbrain) brain you already run
 - **[Development](https://docs.claude-mem.ai/development)** - Building, testing, contributing
 - **[Troubleshooting](https://docs.claude-mem.ai/troubleshooting)** - Common issues & solutions
 
@@ -396,7 +413,7 @@ For contributors, the main parts and where they live:
 - **Hooks** (`src/cli/hook-command.ts`, one adapter per agent in `src/cli/adapters/`): each agent event runs one shell-free command, such as `claude-mem hook claude-code <event>`. For Claude Code that's Setup (`claude --init` / `--maintenance`), SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, SubagentStop and SessionEnd.
 - **The worker** (`src/services/worker-service.ts`, routes in `src/services/worker/http/routes/`): a local HTTP service managed by Bun. It takes tool activity from the hooks, runs the observer, and serves the viewer and search.
 - **The observer** (prompts in `src/sdk/`, one provider per model source in `src/services/worker/`, such as `ClaudeProvider.ts` and `OpenRouterProvider.ts`): turns tool activity into observations and summaries.
-- **Storage** (`src/services/sqlite/`): SQLite at `~/.claude-mem/claude-mem.db` holds sessions, observations and summaries. Chroma adds semantic search on top of SQLite's keyword search (`src/services/worker/search/`).
+- **Storage** (`src/services/sqlite/`): SQLite at `~/.claude-mem/claude-mem.db` holds sessions, observations and summaries. SQLite holds both the semantic and keyword indexes (`src/services/worker/search/`).
 - **Context** (`src/services/context/`): builds the block a new session starts with.
 - **Search** (`src/servers/mcp-server.ts`, `plugin/skills/mem-search/`): the MCP tools and the mem-search skill that drives them.
 - **The viewer** (`src/ui/viewer/` at `/viewer`, `src/ui/my-work/` at `/`): memory, sessions and settings, plus My Work.
@@ -450,7 +467,6 @@ The worker also offers tools for code navigation (`smart_search`, `smart_outline
 - **Node.js**: 20.19 or later in the 20.x line, or 22.12 or later
 - **A supported agent**: Claude Code (latest, with plugin support) or any agent in [Other agents](#other-agents)
 - **Bun**: JavaScript runtime and process manager (auto-installed if missing)
-- **uv**: Python package manager for vector search (auto-installed if missing)
 - **SQLite 3**: For persistent storage (bundled)
 
 ---
@@ -528,7 +544,7 @@ See the **[Development Guide](https://docs.claude-mem.ai/development)** for buil
 
 ## Troubleshooting
 
-Start with `npx claude-mem doctor`. It checks Bun, uv, the hook launcher and the worker, and tells you what to fix.
+Start with `npx claude-mem doctor`. It checks Bun, the hook launcher and the worker, and tells you what to fix.
 
 See the **[Troubleshooting Guide](https://docs.claude-mem.ai/troubleshooting)** for common issues and solutions.
 

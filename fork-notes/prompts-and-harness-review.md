@@ -99,16 +99,15 @@
   store-wide, 17% of the last harness-review window. The predicate lives in
   `src/shared/user-prompts.ts` (fork-owned): `isMachineRelayPrompt` /
   `notMachineRelaySql`, matching on the envelope prefix.
-  Applied in four upstream files, one expression each: `SessionSearch.searchUserPrompts` (SQLite
-  path), `ChromaSearchStrategy` and `SearchManager` (both hydrate Chroma hits through
-  `getUserPromptsByIds` — the SQLite-only fix missed them, caught by querying the live worker),
-  and `services/telemetry/backfill.ts`. Re-sync: re-apply those four.
+  Applied in three upstream files, one expression each: `SessionSearch.searchUserPrompts` (SQLite
+  path), `SearchOrchestrator`'s vector hydration (it goes through `getUserPromptsByIds`, so the
+  SQLite-only fix misses it; the v17.11 merge lost it once with the deleted Chroma strategy),
+  and `services/telemetry/backfill.ts`. Re-sync: re-apply each.
   **Filtered on read, not flagged at capture.** The envelope is already in `prompt_text`, so a
   `source` column would be derived data costing a migration, a `CloudSync`/`SyncApply` schema
   delta and a backfill — and would still leave existing rows unmarked. The row itself is kept:
   what a delegate reported is a real record, and `/api/prompt/:id` still returns it.
-  **Deliberately unfiltered:** the FTS triggers and `ChromaSync` still index relays (Chroma's
-  watermark/pending bookkeeping walks id sequences; excluding rows there would desync it), so a
+  **Deliberately unfiltered:** the FTS triggers and the vector indexer still index relays, so a
   relay can still occupy a semantic top-k slot before being dropped; `timeline` still shows them,
   which is correct for a chronological record. Test: `tests/machine-relay-prompts.test.ts`.
   The harness-review skill drops the same envelopes before classification (commit `33b9eeec`);

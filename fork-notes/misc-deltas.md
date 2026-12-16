@@ -124,10 +124,32 @@ Small, self-contained changes that do not need a section of their own.
 - **The installer's browser funnel is gated by `CMEM_ACCOUNT_LOGIN_ENABLED`**, because it is the
   cmem.ai trial and Stripe hand-off. Upstream moved the login into `terminalAccountAndProvider`,
   which carries the same gate.
-- **`getSelectedProvider` / `selectProviderForGenerator` take `(platformSource, project)`.**
+- **`getSelectedProvider` / `selectProviderForGenerator` take the session's project as their LAST
+  argument** (6th since v17.11, after upstream's `claudeProfile`). Every argument is a string, so a
+  merge that shifts it still typechecks: re-check all callers.
   `CLAUDE_MEM_PROJECT_PROVIDERS` wins over upstream's `CLAUDE_MEM_PROVIDER_BY_SOURCE`.
 - **`known-marketplace-location.ts` names `ormequ`.** It is the new shared source of marketplace
   paths; re-check it on every merge alongside the launcher.
+
+## Adopted at v17.11
+
+- **`CLAUDE_MEM_BRANCH_SCOPED_MEMORY` defaults to `false`** (upstream `true`). Upstream hides
+  memories made on another live local branch that is not merged into the current one. Work here
+  runs in many parallel worktrees whose memory is meant to be shared, so it stays opt-in.
+- **`CLAUDE_MEM_CONVERSATION_OBSERVER_ENABLED` defaults to `false`** (upstream `true`): one more
+  model call per turn (corrections, commitments, overconfidence). Its types are not in the
+  `code` vocabulary; the parser passes a caller's own `observationTypes` through unfolded so the
+  observer can drop foreign types itself.
+- Transcript segments (`CLAUDE_MEM_TRANSCRIPT_SEGMENTS_ENABLED`) keep upstream's `true`: local
+  only, no model call.
+- **The search runtime's inline lockfile is format 1** (`src/services/vector/runtime-lockfile.ts`).
+  Upstream ships format 2, which Bun 1.3.14 refuses (`Unknown lockfile version`), so the frozen
+  install fails and search by meaning silently stays off (one `Local search indexing stopped`
+  warning). Re-check after every merge; drop it once every machine runs a Bun that reads format 2.
+- Tests that exercise either feature switch it on explicitly (marked `fork: off by default`).
+- **About 80 upstream route tests fail with "Server is not running" on Bun 1.3.14**, on clean
+  upstream too: `closeAllConnections()` already closed the listener. Compare against a clean
+  upstream worktree before blaming the merge.
 
 ## Project identity
 

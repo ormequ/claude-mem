@@ -384,7 +384,6 @@ function makeDbManager(): DatabaseManager {
       ensureMemorySessionIdRegistered: () => {},
       storeObservations: () => ({ observationIds: [], summaryId: null, createdAtEpoch: 0 }),
     }),
-    getChromaSync: () => undefined,
   } as unknown as DatabaseManager;
 }
 
