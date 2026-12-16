@@ -142,6 +142,10 @@ Small, self-contained changes that do not need a section of their own.
   observer can drop foreign types itself.
 - Transcript segments (`CLAUDE_MEM_TRANSCRIPT_SEGMENTS_ENABLED`) keep upstream's `true`: local
   only, no model call.
+- **The search runtime's inline lockfile is format 1** (`src/services/vector/runtime-lockfile.ts`).
+  Upstream ships format 2, which Bun 1.3.14 refuses (`Unknown lockfile version`), so the frozen
+  install fails and search by meaning silently stays off (one `Local search indexing stopped`
+  warning). Re-check after every merge; drop it once every machine runs a Bun that reads format 2.
 - Tests that exercise either feature switch it on explicitly (marked `fork: off by default`).
 - **About 80 upstream route tests fail with "Server is not running" on Bun 1.3.14**, on clean
   upstream too: `closeAllConnections()` already closed the listener. Compare against a clean
