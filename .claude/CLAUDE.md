@@ -56,6 +56,22 @@ When the owner does ask for something specific to be committed, keep the method 
 evidence: the lesson, the mechanism and the shape of the failure travel; the counts, dates,
 incidents and quotes stay in `docs-local/`.
 
+## Adopting a new upstream version (fork)
+
+Owner's decision, 2026-12-16: do not merge upstream into the fork again. Instead:
+
+1. **List first.** Before touching code, list every fork change against the recorded upstream base
+   (`fork-notes/branch-layout.md`), one line each: what it does for the owner, which upstream files
+   it touches, and a recommendation (keep / move to `~/.claude-mem/settings.json` / drop / upstream
+   now covers it). The owner strikes out what is not needed. Wait for that answer.
+2. **Then re-apply on clean upstream.** Start from the new upstream tree and apply only the kept
+   changes, one commit per change, each with a test that fails if the change stops working.
+   Bundles and version numbers come from the build, never from conflict resolution.
+
+Keep the diff small by the number of upstream files touched, not only by lines: fork logic goes in
+its own files with a one-line call from upstream code. Compare test failures with a clean upstream
+checkout. The checks and install steps in `fork-notes/upgrade-checklist.md` still apply.
+
 ## Important
 
 No need to edit the changelog ever, it's generated automatically.

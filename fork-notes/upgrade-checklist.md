@@ -1,6 +1,7 @@
 # Upgrade checklist
 
-After rebasing or merging upstream:
+How to bring upstream in (list the fork changes, then re-apply the kept ones on clean upstream):
+`.claude/CLAUDE.md`, "Adopting a new upstream version". After that:
 
 0. Conflicts in generated files (`plugin/scripts/*`, `plugin/ui/*`, `plugin/sqlite/*`,
    `plugin/bun.lock`) are not resolved by hand: take upstream's copy

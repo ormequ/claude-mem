@@ -34,7 +34,10 @@ person's identifying detail. Two consequences, both permanent:
 **The squash also cut the shared ancestry, so an upstream merge has no base to
 compute from.** `main` is a single root commit; `git merge upstream/main` would
 refuse outright, and `--allow-unrelated-histories` would treat every file as a
-conflict. Merge from the recorded base instead — the upstream commit this tree
+conflict. Since 2026-12-16 the fork
+re-applies its changes on clean upstream instead of merging (`.claude/CLAUDE.md`, "Adopting a new
+upstream version"); the base below is what to diff the fork against. The merge used until then worked
+from the recorded base — the upstream commit this tree
 was last merged with:
 
 ```
